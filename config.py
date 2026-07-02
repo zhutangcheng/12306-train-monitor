@@ -15,6 +15,7 @@ DEFAULT_CONFIG = {
     "check_interval": 30,
     "notifications_enabled": True,
     "auto_start_monitor": False,
+    "minimize_browser": True,
     "favorite_routes": [],
     "window_geometry": "1100x700",
     "theme": "default",
@@ -28,6 +29,7 @@ class Config:
     check_interval: int = 30
     notifications_enabled: bool = True
     auto_start_monitor: bool = False
+    minimize_browser: bool = True
     favorite_routes: list = field(default_factory=list)
     window_geometry: str = "1100x700"
     theme: str = "default"
@@ -53,6 +55,7 @@ class Config:
             "check_interval": self.check_interval,
             "notifications_enabled": self.notifications_enabled,
             "auto_start_monitor": self.auto_start_monitor,
+            "minimize_browser": self.minimize_browser,
             "favorite_routes": self.favorite_routes,
             "window_geometry": self.window_geometry,
             "theme": self.theme,

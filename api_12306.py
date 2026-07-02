@@ -106,7 +106,7 @@ def _get_channel(browser: str) -> Optional[str]:
     return channel_map.get(browser.lower())
 
 
-def extract_cookies_via_playwright(browser: str = "edge") -> dict:
+def extract_cookies_via_playwright(browser: str = "edge", minimize: bool = True) -> dict:
     """
     通过 Playwright 启动/连接浏览器，用 CDP 协议提取 12306 Cookie。
 
@@ -115,6 +115,7 @@ def extract_cookies_via_playwright(browser: str = "edge") -> dict:
 
     Args:
         browser: 浏览器名称 (edge, chrome, chromium)
+        minimize: 是否自动最小化浏览器窗口
 
     Returns:
         dict: Cookie名称到值的映射
@@ -180,6 +181,10 @@ def extract_cookies_via_playwright(browser: str = "edge") -> dict:
             timeout=30000,
         )
 
+        # 自动最小化浏览器窗口到任务栏
+        if minimize:
+            _minimize_browser_window()
+
         # 注册退出清理
         atexit.register(_close_playwright)
 
@@ -201,6 +206,26 @@ def extract_cookies_via_playwright(browser: str = "edge") -> dict:
             cookies[cookie["name"]] = cookie["value"]
 
     return cookies
+
+
+def _minimize_browser_window():
+    """
+    通过 CDP 协议最小化 Playwright 浏览器窗口。
+    失败时不抛出异常，最小化是非关键功能。
+    """
+    global _browser_context, _playwright_page
+    if not _playwright_page:
+        return
+    try:
+        cdp = _browser_context.new_cdp_session(_playwright_page)
+        window_info = cdp.send("Browser.getWindowForTarget")
+        if "windowId" in window_info:
+            cdp.send("Browser.setWindowBounds", {
+                "windowId": window_info["windowId"],
+                "bounds": {"windowState": "minimized"},
+            })
+    except Exception:
+        pass  # 最小化失败不影响程序运行
 
 
 def _close_playwright():
@@ -274,11 +299,14 @@ class TicketAPI:
     # Cookie 与 登录
     # ================================================================
 
-    def load_cookies(self) -> bool:
+    def load_cookies(self, minimize: bool = True) -> bool:
         """
         从 Playwright 浏览器提取 Cookie 并加载到 requests Session。
 
         浏览器会保持运行，无需关闭。多次调用复用同一实例。
+
+        Args:
+            minimize: 是否自动最小化浏览器窗口
 
         Returns:
             bool: 是否成功加载到Cookie
@@ -288,7 +316,7 @@ class TicketAPI:
             RuntimeError: Cookie提取失败或未找到12306 Cookie
         """
         try:
-            cookies = extract_cookies_via_playwright(self.browser)
+            cookies = extract_cookies_via_playwright(self.browser, minimize=minimize)
         except ImportError as e:
             raise ImportError(str(e))
         except Exception as e:

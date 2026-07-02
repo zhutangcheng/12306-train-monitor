@@ -3,7 +3,8 @@
   "check_interval": 30,
   "notifications_enabled": true,
   "auto_start_monitor": false,
+  "minimize_browser": true,
   "favorite_routes": [],
-  "window_geometry": "1100x700+104+104",
+  "window_geometry": "1100x700+372+115",
   "theme": "default"
 }

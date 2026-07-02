@@ -460,21 +460,20 @@ class ResultPanel(ttk.Frame):
         self._tags_configured = False
 
     def _configure_tags(self):
-        """配置颜色标签"""
+        """配置颜色标签 — 给整行加背景色来高亮余票状态"""
         if self._tags_configured:
             return
         self._tags_configured = True
 
-        # 创建对应每种座位状态的标签
-        self._tree.tag_configure("available", background=COLOR_AVAILABLE)
-        self._tree.tag_configure("limited", background=COLOR_LIMITED)
-        self._tree.tag_configure("soldout", foreground="red")
-        self._tree.tag_configure("na", foreground="gray")
-        self._tree.tag_configure("not_buyable", foreground="gray")
+        # 行级别颜色标签
+        self._tree.tag_configure("available", background="#d4edda")       # 绿色：有票/充足
+        self._tree.tag_configure("limited", background="#fff3cd")         # 黄色：余票紧张
+        self._tree.tag_configure("soldout", background="#fce4e4")         # 浅红：全部售罄
+        self._tree.tag_configure("not_buyable", foreground="#999999")     # 灰色文字：不可购买
 
     def display_results(self, trains: list):
         """
-        显示查询结果
+        显示查询结果，用行背景色和文字标记高亮余票数量
 
         Args:
             trains: TrainInfo列表（来自API）
@@ -503,7 +502,7 @@ class ResultPanel(ttk.Frame):
 
             # 基本值
             values = [
-                "☐",  # check (will be updated via tag)
+                "☐",
                 train_no,
                 train.get("train_type_name", ""),
                 time_range,
@@ -512,36 +511,52 @@ class ResultPanel(ttk.Frame):
                 train.get("to_station", ""),
             ]
 
-            # 座位值
+            # 座位值 + 计算行级别颜色标签
             seats = train.get("seats", {})
+            row_has_plenty = False   # 有 "有" 或 >10 张
+            row_has_limited = False  # 有 1-10 张
+            row_has_any = False      # 有任何可用票
+
             for sk in self.DEFAULT_SEAT_COLUMNS:
                 seat = seats.get(sk)
                 if seat is None:
                     values.append("—")
-                else:
-                    values.append(seat.get("count", "—"))
+                    continue
 
-            # 插入行
+                count = seat.get("count", "—")
+                available = seat.get("available", False)
+
+                if available:
+                    row_has_any = True
+                    if count == "有":
+                        values.append("有")
+                        row_has_plenty = True
+                    elif count.isdigit():
+                        num = int(count)
+                        values.append(f"{num}张")
+                        if num > 10:
+                            row_has_plenty = True
+                        else:
+                            row_has_limited = True
+                    else:
+                        values.append(str(count))
+                else:
+                    values.append("无")
+
+            # 确定行背景色标签
             tags = []
             if not train.get("can_buy", True):
                 tags.append("not_buyable")
+            elif row_has_plenty:
+                tags.append("available")
+            elif row_has_limited:
+                tags.append("limited")
+            elif row_has_any:
+                tags.append("available")
+            else:
+                tags.append("soldout")
 
-            item_id = self._tree.insert("", tk.END, values=values, tags=tags)
-
-            # 设置座位列的颜色标签
-            for i, sk in enumerate(self.DEFAULT_SEAT_COLUMNS):
-                col_idx = 7 + i  # column index in values
-                seat = seats.get(sk)
-                if seat:
-                    count = seat.get("count", "")
-                    if count == "有":
-                        self._tree.set(item_id, f"seat_{sk}", "有")
-                        # Apply tag via set doesn't work, need item config
-                        pass
-                    elif count.isdigit():
-                        num = int(count)
-                        if num > 0 and num <= 10:
-                            self._tree.set(item_id, f"seat_{sk}", f"{num}张")
+            self._tree.insert("", tk.END, values=values, tags=tags)
 
     def _on_tree_click(self, event):
         """处理点击事件（checkbox切换）"""
@@ -911,20 +926,30 @@ class SettingsPanel(ttk.Frame):
             text="查询后自动开始监控"
         ).pack(side=tk.LEFT)
 
-        # 站点列表刷新
+        # 最小化浏览器
         row5 = ttk.Frame(main)
         row5.pack(fill=tk.X, pady=5)
-        ttk.Label(row5, text="站点列表:", font=(FONT_FAMILY, FONT_SIZE), width=12).pack(side=tk.LEFT)
-        ttk.Button(row5, text="刷新站点列表", command=self._refresh_stations).pack(side=tk.LEFT)
+        ttk.Label(row5, text="浏览器窗口:", font=(FONT_FAMILY, FONT_SIZE), width=12).pack(side=tk.LEFT)
+        self._minimize_browser_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            row5, variable=self._minimize_browser_var,
+            text="启动时自动最小化浏览器到任务栏"
+        ).pack(side=tk.LEFT)
+
+        # 站点列表刷新
+        row6 = ttk.Frame(main)
+        row6.pack(fill=tk.X, pady=5)
+        ttk.Label(row6, text="站点列表:", font=(FONT_FAMILY, FONT_SIZE), width=12).pack(side=tk.LEFT)
+        ttk.Button(row6, text="刷新站点列表", command=self._refresh_stations).pack(side=tk.LEFT)
 
         # 保存按钮
-        row6 = ttk.Frame(main)
-        row6.pack(fill=tk.X, pady=(20, 5))
-        ttk.Button(row6, text="💾 保存设置", command=self._save_config).pack(side=tk.LEFT)
+        row7 = ttk.Frame(main)
+        row7.pack(fill=tk.X, pady=(20, 5))
+        ttk.Button(row7, text="💾 保存设置", command=self._save_config).pack(side=tk.LEFT)
 
         # 登录状态
-        row7 = ttk.Frame(main)
-        row7.pack(fill=tk.X, pady=10)
+        row8 = ttk.Frame(main)
+        row8.pack(fill=tk.X, pady=10)
         self._login_status = ttk.Label(row7, text="登录状态: 检测中...", font=(FONT_FAMILY, FONT_SIZE))
         self._login_status.pack(side=tk.LEFT)
 
@@ -934,6 +959,7 @@ class SettingsPanel(ttk.Frame):
         self._interval_var.set(self._config.check_interval)
         self._notify_var.set(self._config.notifications_enabled)
         self._auto_monitor_var.set(self._config.auto_start_monitor)
+        self._minimize_browser_var.set(self._config.minimize_browser)
 
     def _save_config(self):
         """保存设置"""
@@ -941,6 +967,7 @@ class SettingsPanel(ttk.Frame):
         self._config.check_interval = self._interval_var.get()
         self._config.notifications_enabled = self._notify_var.get()
         self._config.auto_start_monitor = self._auto_monitor_var.get()
+        self._config.minimize_browser = self._minimize_browser_var.get()
         self._config.save()
 
         if self._on_config_change:
@@ -953,7 +980,7 @@ class SettingsPanel(ttk.Frame):
         try:
             browser = self._browser_var.get()
             self._api.browser = browser
-            self._api.load_cookies()
+            self._api.load_cookies(minimize=self._config.minimize_browser)
             if self._api.check_login():
                 self._login_status.config(text="登录状态: ✅ 已登录", foreground="green")
                 messagebox.showinfo("成功", "Cookie加载成功，已登录")
@@ -1254,7 +1281,7 @@ class MainWindow:
     def _reload_cookies(self):
         """重新加载Cookie"""
         try:
-            self._api.load_cookies()
+            self._api.load_cookies(minimize=self._config.minimize_browser)
             logged_in = self._api.check_login()
             self._settings_panel.update_login_status(logged_in)
             if logged_in:
@@ -1369,7 +1396,7 @@ class MainWindow:
         """运行主循环"""
         # 尝试加载Cookie
         try:
-            self._api.load_cookies()
+            self._api.load_cookies(minimize=self._config.minimize_browser)
             logged_in = self._api.check_login()
             self._settings_panel.update_login_status(logged_in)
             if logged_in:
