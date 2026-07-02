@@ -460,16 +460,27 @@ class ResultPanel(ttk.Frame):
         self._tags_configured = False
 
     def _configure_tags(self):
-        """配置颜色标签 — 给整行加背景色来高亮余票状态"""
-        if self._tags_configured:
-            return
-        self._tags_configured = True
-
-        # 行级别颜色标签
-        self._tree.tag_configure("available", background="#d4edda")       # 绿色：有票/充足
-        self._tree.tag_configure("limited", background="#fff3cd")         # 黄色：余票紧张
-        self._tree.tag_configure("soldout", background="#fce4e4")         # 浅红：全部售罄
-        self._tree.tag_configure("not_buyable", foreground="#999999")     # 灰色文字：不可购买
+        """
+        配置 Treeview 行标签颜色。
+        每次都重新配置以确保颜色生效（clam 主题下需要 widget 完全就绪后配置）。
+        """
+        # 每次查询都可能需要重新配置（首次 widget 可能未完全就绪）
+        self._tree.tag_configure("available",
+            background="#c8e6c9",    # 浅绿背景
+            foreground="#1b5e20",    # 深绿文字
+        )
+        self._tree.tag_configure("limited",
+            background="#fff9c4",    # 浅黄背景
+            foreground="#e65100",    # 深橙文字
+        )
+        self._tree.tag_configure("soldout",
+            background="#ffcdd2",    # 浅红背景
+            foreground="#b71c1c",    # 深红文字
+        )
+        self._tree.tag_configure("not_buyable",
+            background="#f5f5f5",    # 浅灰背景
+            foreground="#9e9e9e",    # 灰色文字
+        )
 
     def display_results(self, trains: list):
         """
@@ -543,18 +554,27 @@ class ResultPanel(ttk.Frame):
                 else:
                     values.append("无")
 
-            # 确定行背景色标签
+            # 确定行背景色标签 + 车次号前的彩色圆点指示器
             tags = []
+            indicator = ""
             if not train.get("can_buy", True):
                 tags.append("not_buyable")
+                indicator = "⚪ "    # 灰色圆点：不可购买
             elif row_has_plenty:
                 tags.append("available")
+                indicator = "🟢 "    # 绿色圆点：有票/充足
             elif row_has_limited:
                 tags.append("limited")
+                indicator = "🟡 "    # 黄色圆点：余票紧张(1-10张)
             elif row_has_any:
                 tags.append("available")
+                indicator = "🟢 "
             else:
                 tags.append("soldout")
+                indicator = "🔴 "    # 红色圆点：全部售罄
+
+            # 把彩色指示器加到车次号前面（第2列 = index 1）
+            values[1] = indicator + values[1]
 
             self._tree.insert("", tk.END, values=values, tags=tags)
 
@@ -567,10 +587,11 @@ class ResultPanel(ttk.Frame):
                 item = self._tree.identify_row(event.y)
                 if item:
                     values = list(self._tree.item(item, "values"))
-                    train_no = values[1]
-                    if train_no in self._check_vars:
-                        current = self._check_vars[train_no].get()
-                        self._check_vars[train_no].set(not current)
+                    # 车次号前面有彩色指示器 (🟢/🟡/🔴/⚪ + 空格)，去掉它
+                    raw_train_no = values[1][2:] if len(values[1]) > 2 else values[1]
+                    if raw_train_no in self._check_vars:
+                        current = self._check_vars[raw_train_no].get()
+                        self._check_vars[raw_train_no].set(not current)
                         values[0] = "☑" if not current else "☐"
                         self._tree.item(item, values=values)
 
@@ -583,9 +604,10 @@ class ResultPanel(ttk.Frame):
         select = self._select_all_var.get()
         for item in self._tree.get_children():
             values = list(self._tree.item(item, "values"))
-            train_no = values[1]
-            if train_no in self._check_vars:
-                self._check_vars[train_no].set(select)
+            # 车次号前面有彩色指示器，去掉它(前2字符)
+            raw_train_no = values[1][2:] if len(values[1]) > 2 else values[1]
+            if raw_train_no in self._check_vars:
+                self._check_vars[raw_train_no].set(select)
                 values[0] = "☑" if select else "☐"
                 self._tree.item(item, values=values)
 
@@ -1053,6 +1075,19 @@ class MainWindow:
         style.configure("TLabel", font=(FONT_FAMILY, FONT_SIZE))
         style.configure("TCheckbutton", font=(FONT_FAMILY, FONT_SIZE))
         style.configure("TNotebook.Tab", font=(FONT_FAMILY, FONT_SIZE))
+
+        # Treeview 样式 — 确保 tag 背景色能正常渲染整行
+        style.configure("Treeview",
+            background="white",
+            fieldbackground="white",
+            rowheight=26,
+            borderwidth=0,
+        )
+        # 选中行用标准蓝色，不影响非选中行的 tag 背景色
+        style.map("Treeview",
+            background=[("selected", "#0078d7")],
+            foreground=[("selected", "white")],
+        )
 
     def _create_widgets(self):
         """创建所有界面组件"""
