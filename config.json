@@ -1,0 +1,9 @@
+{
+  "browser": "edge",
+  "check_interval": 30,
+  "notifications_enabled": true,
+  "auto_start_monitor": false,
+  "favorite_routes": [],
+  "window_geometry": "1100x700+104+104",
+  "theme": "default"
+}

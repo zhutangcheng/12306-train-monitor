@@ -1,0 +1,1395 @@
+"""
+GUI界面模块（tkinter）
+提供车票查询、结果显示、监控管理的图形界面
+"""
+import os
+import re
+import queue
+import threading
+import tkinter as tk
+from tkinter import ttk, messagebox, scrolledtext
+from datetime import datetime, timedelta
+from typing import Optional
+
+from config import Config
+from api_12306 import TicketAPI, SEAT_TYPE_MAP
+from monitor import (
+    MonitorEngine, MonitorTask, MonitorEvent, SeatChange, Notifier,
+    create_monitor_task,
+)
+
+
+# ============================================================
+# 样式常量
+# ============================================================
+
+FONT_FAMILY = "Microsoft YaHei"
+FONT_SIZE = 10
+FONT_SIZE_SMALL = 9
+FONT_SIZE_TITLE = 12
+
+# 座位颜色
+COLOR_AVAILABLE = "#d4edda"     # 有票 - 绿色背景
+COLOR_LIMITED = "#fff3cd"       # 余票少 - 橙色背景
+COLOR_SOLD_OUT = "#f8d7da"      # 无票 - 红色文字
+COLOR_NOT_APPLICABLE = "#e2e3e5"  # 不适用 - 灰色
+
+
+# ============================================================
+# 自定义控件
+# ============================================================
+
+class AutocompleteEntry(ttk.Frame):
+    """带自动补全的输入框"""
+
+    def __init__(self, parent, search_func, on_select=None, placeholder="", **kwargs):
+        """
+        Args:
+            parent: 父控件
+            search_func: 搜索函数 (keyword, limit) -> list[dict]
+                         每个dict需有 'name' 和 'code'
+            on_select: 选择回调 (name, code) -> None
+            placeholder: 占位文本
+        """
+        super().__init__(parent)
+        self._search_func = search_func
+        self._on_select = on_select
+        self._placeholder = placeholder
+        self._selected_code = ""
+        self._selected_name = ""
+
+        # 输入框
+        self._var = tk.StringVar()
+        self._entry = ttk.Entry(self, textvariable=self._var, font=(FONT_FAMILY, FONT_SIZE))
+        self._entry.pack(fill=tk.X)
+        self._entry.bind("<KeyRelease>", self._on_key)
+        self._entry.bind("<FocusIn>", self._on_focus_in)
+        self._entry.bind("<FocusOut>", self._on_focus_out)
+        self._entry.bind("<Down>", self._focus_dropdown)
+        self._entry.bind("<Escape>", self._hide_dropdown)
+        self._entry.bind("<Return>", self._select_first)
+
+        # 设置占位符
+        if placeholder:
+            self._show_placeholder()
+
+        # 下拉列表
+        self._dropdown = None
+        self._listbox = None
+        self._results = []
+
+    def _show_placeholder(self):
+        if not self._var.get():
+            self._var.set(self._placeholder)
+            self._entry.configure(foreground="gray")
+
+    def _on_focus_in(self, event):
+        if self._var.get() == self._placeholder:
+            self._var.set("")
+            self._entry.configure(foreground="black")
+        # 如果已有内容，显示下拉
+        if self._var.get() and self._var.get() != self._placeholder:
+            self._do_search()
+
+    def _on_focus_out(self, event):
+        if not self._var.get():
+            self._show_placeholder()
+            self._selected_code = ""
+            self._selected_name = ""
+        # 延迟隐藏，让点击下拉项生效
+        self.after(200, self._hide_dropdown)
+
+    def _on_key(self, event):
+        """键盘事件处理"""
+        key = event.keysym
+        if key in ("Up", "Down", "Return", "Escape", "Tab"):
+            return
+
+        text = self._var.get()
+        if text == self._placeholder:
+            return
+
+        if len(text) >= 1:
+            self.after(100, self._do_search)  # 防抖
+
+    def _do_search(self):
+        """执行搜索"""
+        text = self._var.get()
+        if not text or text == self._placeholder:
+            self._hide_dropdown()
+            return
+
+        try:
+            self._results = self._search_func(text, limit=15)
+        except Exception:
+            self._results = []
+
+        if self._results:
+            self._show_dropdown()
+        else:
+            self._hide_dropdown()
+
+    def _show_dropdown(self):
+        """显示下拉列表"""
+        if self._dropdown is None:
+            self._dropdown = tk.Toplevel(self)
+            self._dropdown.wm_overrideredirect(True)
+            self._dropdown.wm_attributes("-topmost", True)
+
+            # Listbox + Scrollbar
+            frame = ttk.Frame(self._dropdown)
+            frame.pack(fill=tk.BOTH, expand=True)
+
+            scrollbar = ttk.Scrollbar(frame, orient=tk.VERTICAL)
+            self._listbox = tk.Listbox(
+                frame,
+                font=(FONT_FAMILY, FONT_SIZE),
+                yscrollcommand=scrollbar.set,
+                selectmode=tk.SINGLE,
+                activestyle="none",
+            )
+            scrollbar.config(command=self._listbox.yview)
+            self._listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+            scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+
+            self._listbox.bind("<ButtonRelease-1>", self._on_select_item)
+            self._listbox.bind("<Return>", self._on_select_item)
+            self._listbox.bind("<Escape>", lambda e: self._hide_dropdown())
+
+        # 更新列表内容
+        self._listbox.delete(0, tk.END)
+        for r in self._results:
+            display = f"{r['name']} ({r['code']})"
+            if 'pinyin' in r and r['pinyin']:
+                display += f"  [{r['pinyin']}]"
+            self._listbox.insert(tk.END, display)
+
+        # 限制高度
+        max_height = min(len(self._results), 10)
+        self._listbox.configure(height=max_height)
+
+        # 定位下拉框（在输入框下方）
+        x = self._entry.winfo_rootx()
+        y = self._entry.winfo_rooty() + self._entry.winfo_height()
+        w = self._entry.winfo_width()
+        self._dropdown.geometry(f"{w}x{max_height * 22}+{x}+{y}")
+        self._dropdown.lift()
+
+    def _hide_dropdown(self, event=None):
+        """隐藏下拉列表"""
+        if self._dropdown:
+            self._dropdown.withdraw()
+
+    def _focus_dropdown(self, event):
+        """焦点移到下拉列表"""
+        if self._dropdown and self._listbox:
+            try:
+                self._dropdown.deiconify()
+                self._listbox.focus_set()
+                self._listbox.select_set(0)
+            except tk.TclError:
+                pass
+
+    def _select_first(self, event=None):
+        """选择第一个结果"""
+        if self._listbox and self._results:
+            self._select_result(0)
+        return "break"
+
+    def _on_select_item(self, event=None):
+        """点击下拉项"""
+        if self._listbox:
+            sel = self._listbox.curselection()
+            if sel:
+                self._select_result(sel[0])
+
+    def _select_result(self, idx: int):
+        """选择指定索引的结果"""
+        if 0 <= idx < len(self._results):
+            r = self._results[idx]
+            self._selected_name = r["name"]
+            self._selected_code = r["code"]
+            self._var.set(f"{r['name']} ({r['code']})")
+            self._entry.configure(foreground="black")
+            self._hide_dropdown()
+            if self._on_select:
+                self._on_select(r["name"], r["code"])
+
+    def get_code(self) -> str:
+        """获取选中的电报码"""
+        return self._selected_code
+
+    def get_name(self) -> str:
+        """获取选中的站名"""
+        return self._selected_name
+
+    def set_value(self, name: str, code: str):
+        """设置值"""
+        self._selected_name = name
+        self._selected_code = code
+        self._var.set(f"{name} ({code})")
+        self._entry.configure(foreground="black")
+
+    def clear(self):
+        """清除输入"""
+        self._selected_code = ""
+        self._selected_name = ""
+        self._show_placeholder()
+
+
+# ============================================================
+# 查询面板
+# ============================================================
+
+class QueryPanel(ttk.Frame):
+    """车票查询面板"""
+
+    def __init__(self, parent, api: TicketAPI, on_query, **kwargs):
+        super().__init__(parent, **kwargs)
+        self._api = api
+        self._on_query = on_query  # callback(from_code, to_code, date)
+
+        self._create_widgets()
+
+    def _create_widgets(self):
+        # 主容器
+        main = ttk.Frame(self)
+        main.pack(fill=tk.X, padx=10, pady=10)
+
+        # 第一行：出发站、交换按钮、到达站
+        row1 = ttk.Frame(main)
+        row1.pack(fill=tk.X, pady=(0, 5))
+
+        ttk.Label(row1, text="出发站:", font=(FONT_FAMILY, FONT_SIZE)).pack(side=tk.LEFT, padx=(0, 5))
+        self._from_entry = AutocompleteEntry(
+            row1,
+            search_func=self._api.search_stations,
+            placeholder="输入站名或拼音首字母",
+        )
+        self._from_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 5))
+
+        # 交换按钮
+        swap_btn = ttk.Button(row1, text="⇄", width=3, command=self._swap_stations)
+        swap_btn.pack(side=tk.LEFT, padx=(0, 5))
+
+        ttk.Label(row1, text="到达站:", font=(FONT_FAMILY, FONT_SIZE)).pack(side=tk.LEFT, padx=(0, 5))
+        self._to_entry = AutocompleteEntry(
+            row1,
+            search_func=self._api.search_stations,
+            placeholder="输入站名或拼音首字母",
+        )
+        self._to_entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        # 第二行：日期、查询按钮
+        row2 = ttk.Frame(main)
+        row2.pack(fill=tk.X, pady=(5, 0))
+
+        ttk.Label(row2, text="乘车日期:", font=(FONT_FAMILY, FONT_SIZE)).pack(side=tk.LEFT, padx=(0, 5))
+
+        self._date_var = tk.StringVar(value=datetime.now().strftime("%Y-%m-%d"))
+        self._date_entry = ttk.Entry(row2, textvariable=self._date_var, width=12, font=(FONT_FAMILY, FONT_SIZE))
+        self._date_entry.pack(side=tk.LEFT, padx=(0, 5))
+
+        # 日期快捷按钮
+        ttk.Button(row2, text="今天", width=4, command=lambda: self._set_date(0)).pack(side=tk.LEFT, padx=2)
+        ttk.Button(row2, text="明天", width=4, command=lambda: self._set_date(1)).pack(side=tk.LEFT, padx=2)
+        ttk.Button(row2, text="后天", width=4, command=lambda: self._set_date(2)).pack(side=tk.LEFT, padx=2)
+
+        # 查询按钮
+        self._query_btn = ttk.Button(row2, text="🔍 查询车次", command=self._do_query)
+        self._query_btn.pack(side=tk.RIGHT, padx=(10, 0))
+
+        # 常用线路
+        row3 = ttk.Frame(main)
+        row3.pack(fill=tk.X, pady=(10, 0))
+        ttk.Label(row3, text="常用线路:", font=(FONT_FAMILY, FONT_SIZE_SMALL), foreground="gray").pack(side=tk.LEFT)
+
+    def _set_date(self, offset: int):
+        """设置日期"""
+        d = datetime.now() + timedelta(days=offset)
+        self._date_var.set(d.strftime("%Y-%m-%d"))
+
+    def _swap_stations(self):
+        """交换出发站和到达站"""
+        from_name = self._from_entry.get_name()
+        from_code = self._from_entry.get_code()
+        to_name = self._to_entry.get_name()
+        to_code = self._to_entry.get_code()
+
+        if to_name and to_code:
+            self._from_entry.set_value(to_name, to_code)
+        if from_name and from_code:
+            self._to_entry.set_value(from_name, from_code)
+
+    def _do_query(self):
+        """触发查询"""
+        from_code = self._from_entry.get_code()
+        to_code = self._to_entry.get_code()
+        date = self._date_var.get()
+
+        # 验证输入
+        if not from_code:
+            messagebox.showwarning("提示", "请选择出发站")
+            return
+        if not to_code:
+            messagebox.showwarning("提示", "请选择到达站")
+            return
+        if from_code == to_code:
+            messagebox.showwarning("提示", "出发站和到达站不能相同")
+            return
+        if not re.match(r"^\d{4}-\d{2}-\d{2}$", date):
+            messagebox.showwarning("提示", "日期格式不正确，请使用 YYYY-MM-DD 格式")
+            return
+
+        self._on_query(from_code, to_code, date)
+
+    def get_query_params(self) -> tuple:
+        """获取当前查询参数"""
+        return (
+            self._from_entry.get_code(),
+            self._to_entry.get_code(),
+            self._date_var.get(),
+            self._from_entry.get_name(),
+            self._to_entry.get_name(),
+        )
+
+    def update_favorites(self, favs: list):
+        """更新常用线路"""
+        # TODO: 显示常用线路按钮
+        pass
+
+
+# ============================================================
+# 结果显示面板
+# ============================================================
+
+class ResultPanel(ttk.Frame):
+    """车次查询结果面板"""
+
+    # 默认显示的座位列
+    DEFAULT_SEAT_COLUMNS = ["swz", "zy", "ze", "rw", "yw", "yz", "wz"]
+
+    def __init__(self, parent, on_add_monitor=None, **kwargs):
+        super().__init__(parent, **kwargs)
+        self._on_add_monitor = on_add_monitor  # callback(selected_trains)
+        self._trains = []
+        self._check_vars = {}  # train_no -> tk.BooleanVar
+
+        self._create_widgets()
+
+    def _create_widgets(self):
+        # 工具栏
+        toolbar = ttk.Frame(self)
+        toolbar.pack(fill=tk.X, padx=10, pady=(5, 0))
+
+        ttk.Label(toolbar, text="查询结果", font=(FONT_FAMILY, FONT_SIZE_TITLE, "bold")).pack(side=tk.LEFT)
+
+        self._result_count_label = ttk.Label(toolbar, text="", font=(FONT_FAMILY, FONT_SIZE_SMALL))
+        self._result_count_label.pack(side=tk.LEFT, padx=(10, 0))
+
+        self._add_monitor_btn = ttk.Button(
+            toolbar, text="➕ 加入监控", command=self._add_to_monitor, state=tk.DISABLED
+        )
+        self._add_monitor_btn.pack(side=tk.RIGHT)
+
+        self._select_all_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            toolbar, text="全选", variable=self._select_all_var, command=self._toggle_select_all
+        ).pack(side=tk.RIGHT, padx=(0, 10))
+
+        # Treeview容器
+        tree_frame = ttk.Frame(self)
+        tree_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=5)
+
+        # 创建Treeview
+        columns = ["check", "train_no", "type", "time_range", "duration", "from_station", "to_station"]
+        # 添加座位列
+        for sk in self.DEFAULT_SEAT_COLUMNS:
+            columns.append(f"seat_{sk}")
+
+        self._tree = ttk.Treeview(
+            tree_frame,
+            columns=columns,
+            show="headings",
+            selectmode="extended",
+        )
+
+        # 配置列标题和宽度
+        col_config = {
+            "check": ("选择", 40),
+            "train_no": ("车次", 80),
+            "type": ("类型", 50),
+            "time_range": ("出发 → 到达", 130),
+            "duration": ("历时", 70),
+            "from_station": ("出发站", 80),
+            "to_station": ("到达站", 80),
+        }
+        seat_names = {sk: SEAT_TYPE_MAP.get(sk, sk) for sk in self.DEFAULT_SEAT_COLUMNS}
+        for sk in self.DEFAULT_SEAT_COLUMNS:
+            col_config[f"seat_{sk}"] = (seat_names[sk], 65)
+
+        for col_id, (title, width) in col_config.items():
+            self._tree.heading(col_id, text=title)
+            self._tree.column(col_id, width=width, anchor=tk.CENTER, minwidth=width)
+
+        # 特殊对齐
+        self._tree.column("time_range", anchor=tk.CENTER)
+        self._tree.column("train_no", anchor=tk.CENTER)
+
+        # 滚动条
+        v_scrollbar = ttk.Scrollbar(tree_frame, orient=tk.VERTICAL, command=self._tree.yview)
+        h_scrollbar = ttk.Scrollbar(tree_frame, orient=tk.HORIZONTAL, command=self._tree.xview)
+        self._tree.configure(yscrollcommand=v_scrollbar.set, xscrollcommand=h_scrollbar.set)
+
+        self._tree.grid(row=0, column=0, sticky="nsew")
+        v_scrollbar.grid(row=0, column=1, sticky="ns")
+        h_scrollbar.grid(row=1, column=0, sticky="ew")
+
+        tree_frame.rowconfigure(0, weight=1)
+        tree_frame.columnconfigure(0, weight=1)
+
+        # 绑定事件
+        self._tree.bind("<Button-1>", self._on_tree_click)
+
+        # 右键菜单
+        self._context_menu = tk.Menu(self, tearoff=0)
+        self._context_menu.add_command(label="加入监控", command=self._add_to_monitor)
+        self._tree.bind("<Button-3>", self._show_context_menu)
+
+        # 标签
+        self._tags_configured = False
+
+    def _configure_tags(self):
+        """配置颜色标签"""
+        if self._tags_configured:
+            return
+        self._tags_configured = True
+
+        # 创建对应每种座位状态的标签
+        self._tree.tag_configure("available", background=COLOR_AVAILABLE)
+        self._tree.tag_configure("limited", background=COLOR_LIMITED)
+        self._tree.tag_configure("soldout", foreground="red")
+        self._tree.tag_configure("na", foreground="gray")
+        self._tree.tag_configure("not_buyable", foreground="gray")
+
+    def display_results(self, trains: list):
+        """
+        显示查询结果
+
+        Args:
+            trains: TrainInfo列表（来自API）
+        """
+        self._configure_tags()
+        self._trains = trains
+        self._check_vars.clear()
+
+        # 清空
+        for item in self._tree.get_children():
+            self._tree.delete(item)
+
+        if not trains:
+            self._result_count_label.config(text="未找到车次")
+            self._add_monitor_btn.config(state=tk.DISABLED)
+            return
+
+        self._result_count_label.config(text=f"共 {len(trains)} 趟车次")
+
+        for train in trains:
+            train_no = train["train_no"]
+            self._check_vars[train_no] = tk.BooleanVar(value=False)
+
+            # 时间显示
+            time_range = f"{train['start_time']} → {train['arrive_time']}"
+
+            # 基本值
+            values = [
+                "☐",  # check (will be updated via tag)
+                train_no,
+                train.get("train_type_name", ""),
+                time_range,
+                train.get("duration_str", train.get("duration", "")),
+                train.get("from_station", ""),
+                train.get("to_station", ""),
+            ]
+
+            # 座位值
+            seats = train.get("seats", {})
+            for sk in self.DEFAULT_SEAT_COLUMNS:
+                seat = seats.get(sk)
+                if seat is None:
+                    values.append("—")
+                else:
+                    values.append(seat.get("count", "—"))
+
+            # 插入行
+            tags = []
+            if not train.get("can_buy", True):
+                tags.append("not_buyable")
+
+            item_id = self._tree.insert("", tk.END, values=values, tags=tags)
+
+            # 设置座位列的颜色标签
+            for i, sk in enumerate(self.DEFAULT_SEAT_COLUMNS):
+                col_idx = 7 + i  # column index in values
+                seat = seats.get(sk)
+                if seat:
+                    count = seat.get("count", "")
+                    if count == "有":
+                        self._tree.set(item_id, f"seat_{sk}", "有")
+                        # Apply tag via set doesn't work, need item config
+                        pass
+                    elif count.isdigit():
+                        num = int(count)
+                        if num > 0 and num <= 10:
+                            self._tree.set(item_id, f"seat_{sk}", f"{num}张")
+
+    def _on_tree_click(self, event):
+        """处理点击事件（checkbox切换）"""
+        region = self._tree.identify_region(event.x, event.y)
+        if region == "cell":
+            column = self._tree.identify_column(event.x)
+            if column == "#1":  # checkbox column
+                item = self._tree.identify_row(event.y)
+                if item:
+                    values = list(self._tree.item(item, "values"))
+                    train_no = values[1]
+                    if train_no in self._check_vars:
+                        current = self._check_vars[train_no].get()
+                        self._check_vars[train_no].set(not current)
+                        values[0] = "☑" if not current else "☐"
+                        self._tree.item(item, values=values)
+
+                        # 更新按钮状态
+                        any_checked = any(v.get() for v in self._check_vars.values())
+                        self._add_monitor_btn.config(state=tk.NORMAL if any_checked else tk.DISABLED)
+
+    def _toggle_select_all(self):
+        """全选/取消全选"""
+        select = self._select_all_var.get()
+        for item in self._tree.get_children():
+            values = list(self._tree.item(item, "values"))
+            train_no = values[1]
+            if train_no in self._check_vars:
+                self._check_vars[train_no].set(select)
+                values[0] = "☑" if select else "☐"
+                self._tree.item(item, values=values)
+
+        self._add_monitor_btn.config(state=tk.NORMAL if select else tk.DISABLED)
+
+    def _show_context_menu(self, event):
+        """显示右键菜单"""
+        item = self._tree.identify_row(event.y)
+        if item:
+            self._tree.selection_set(item)
+            self._context_menu.post(event.x_root, event.y_root)
+
+    def _add_to_monitor(self):
+        """将选中的车次加入监控"""
+        selected_trains = []
+        for train in self._trains:
+            train_no = train["train_no"]
+            if self._check_vars.get(train_no, tk.BooleanVar(value=False)).get():
+                selected_trains.append(train)
+
+        if not selected_trains:
+            messagebox.showwarning("提示", "请先勾选要监控的车次")
+            return
+
+        if self._on_add_monitor:
+            self._on_add_monitor(selected_trains)
+
+    def get_selected_trains(self) -> list:
+        """获取选中的车次"""
+        return [
+            t for t in self._trains
+            if self._check_vars.get(t["train_no"], tk.BooleanVar(value=False)).get()
+        ]
+
+
+# ============================================================
+# 监控面板
+# ============================================================
+
+class MonitorPanel(ttk.Frame):
+    """监控任务管理面板"""
+
+    def __init__(self, parent, monitor_engine: MonitorEngine, config: Config, **kwargs):
+        super().__init__(parent, **kwargs)
+        self._engine = monitor_engine
+        self._config = config
+
+        self._create_widgets()
+
+    def _create_widgets(self):
+        # 工具栏
+        toolbar = ttk.Frame(self)
+        toolbar.pack(fill=tk.X, padx=10, pady=(10, 0))
+
+        ttk.Label(toolbar, text="监控任务", font=(FONT_FAMILY, FONT_SIZE_TITLE, "bold")).pack(side=tk.LEFT)
+
+        self._pause_btn = ttk.Button(toolbar, text="⏸ 全部暂停", command=self._toggle_pause)
+        self._pause_btn.pack(side=tk.RIGHT, padx=2)
+
+        self._remove_all_btn = ttk.Button(
+            toolbar, text="清空全部", command=self._remove_all_tasks
+        )
+        self._remove_all_btn.pack(side=tk.RIGHT, padx=2)
+
+        self._remove_btn = ttk.Button(
+            toolbar, text="删除选中", command=self._remove_selected, state=tk.DISABLED
+        )
+        self._remove_btn.pack(side=tk.RIGHT, padx=2)
+
+        # 任务列表
+        list_frame = ttk.Frame(self)
+        list_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=5)
+
+        columns = ("task_id", "route", "date", "trains", "seats", "interval", "last_check", "status")
+        self._task_tree = ttk.Treeview(
+            list_frame,
+            columns=columns,
+            show="headings",
+            selectmode="extended",
+        )
+
+        col_config = {
+            "task_id": ("ID", 0),  # 隐藏
+            "route": ("路线", 130),
+            "date": ("日期", 90),
+            "trains": ("监控车次", 120),
+            "seats": ("目标座位", 120),
+            "interval": ("间隔", 55),
+            "last_check": ("上次检查", 90),
+            "status": ("状态", 80),
+        }
+        for col_id, (title, width) in col_config.items():
+            self._task_tree.heading(col_id, text=title)
+            self._task_tree.column(col_id, width=width, anchor=tk.CENTER, minwidth=40 if width else width)
+
+        self._task_tree.column("task_id", width=0, stretch=False)
+        self._task_tree.column("route", anchor=tk.W)
+
+        v_scrollbar = ttk.Scrollbar(list_frame, orient=tk.VERTICAL, command=self._task_tree.yview)
+        self._task_tree.configure(yscrollcommand=v_scrollbar.set)
+
+        self._task_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        v_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+
+        self._task_tree.bind("<<TreeviewSelect>>", self._on_task_select)
+
+        # 右键菜单
+        self._task_menu = tk.Menu(self, tearoff=0)
+        self._task_menu.add_command(label="暂停/恢复", command=self._toggle_task)
+        self._task_menu.add_command(label="立即检查", command=self._check_now)
+        self._task_menu.add_separator()
+        self._task_menu.add_command(label="删除", command=self._remove_selected)
+        self._task_tree.bind("<Button-3>", self._show_task_menu)
+
+        # 监控日志
+        log_frame = ttk.LabelFrame(self, text="监控日志", padding=5)
+        log_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=(5, 10))
+
+        self._log_text = scrolledtext.ScrolledText(
+            log_frame,
+            height=8,
+            font=(FONT_FAMILY, FONT_SIZE_SMALL),
+            wrap=tk.WORD,
+            state=tk.DISABLED,
+        )
+        self._log_text.pack(fill=tk.BOTH, expand=True)
+
+        # 标签配置
+        self._task_tree.tag_configure("running", foreground="green")
+        self._task_tree.tag_configure("paused", foreground="gray")
+        self._task_tree.tag_configure("error", foreground="red")
+
+    def add_task(self, task: MonitorTask):
+        """添加监控任务到视图"""
+        route = f"{task.from_station} → {task.to_station}"
+        trains_str = ", ".join(task.target_trains) if task.target_trains else "全部车次"
+        seats_str = ", ".join(task.target_seats) if task.target_seats else "全部座位"
+        interval_str = f"{task.check_interval}秒"
+        status_str = "● 运行中" if task.is_active else "● 已暂停"
+        tag = "running" if task.is_active else "paused"
+
+        values = (
+            task.task_id,
+            route,
+            task.train_date,
+            trains_str,
+            seats_str,
+            interval_str,
+            task.last_check_time or "—",
+            status_str,
+        )
+        self._task_tree.insert("", tk.END, values=values, tags=(tag,))
+        self._add_log(f"[添加] 监控 {route} ({task.train_date})")
+
+    def update_task(self, task: MonitorTask):
+        """更新任务显示"""
+        for item in self._task_tree.get_children():
+            if self._task_tree.item(item, "values")[0] == task.task_id:
+                status_str = "● 运行中" if task.is_active else "● 已暂停"
+                if task.error_count > 0:
+                    status_str = f"⚠ 错误({task.error_count})"
+                    tag = "error"
+                elif task.is_active:
+                    tag = "running"
+                else:
+                    tag = "paused"
+
+                values = (
+                    task.task_id,
+                    f"{task.from_station} → {task.to_station}",
+                    task.train_date,
+                    ", ".join(task.target_trains) if task.target_trains else "全部车次",
+                    ", ".join(task.target_seats) if task.target_seats else "全部座位",
+                    f"{task.check_interval}秒",
+                    task.last_check_time or "—",
+                    status_str,
+                )
+                self._task_tree.item(item, values=values, tags=(tag,))
+                return
+
+    def remove_task(self, task_id: str):
+        """移除任务"""
+        for item in self._task_tree.get_children():
+            if self._task_tree.item(item, "values")[0] == task_id:
+                self._task_tree.delete(item)
+                return
+
+    def _toggle_pause(self):
+        """切换全部暂停/恢复"""
+        if self._engine.is_paused:
+            self._engine.resume_all()
+            self._pause_btn.config(text="⏸ 全部暂停")
+            self._add_log("[系统] 全部任务已恢复")
+        else:
+            self._engine.pause_all()
+            self._pause_btn.config(text="▶ 全部恢复")
+            self._add_log("[系统] 全部任务已暂停")
+
+        self._refresh_task_list()
+
+    def _toggle_task(self):
+        """切换选中任务的暂停/恢复"""
+        for item in self._task_tree.selection():
+            task_id = self._task_tree.item(item, "values")[0]
+            task = self._engine.get_task(task_id)
+            if task:
+                task.is_active = not task.is_active
+                self._engine.update_task(task)
+                status = "恢复" if task.is_active else "暂停"
+                self._add_log(f"[{status}] {task.from_station}→{task.to_station}")
+        self._refresh_task_list()
+
+    def _check_now(self):
+        """立即检查选中的任务"""
+        for item in self._task_tree.selection():
+            task_id = self._task_tree.item(item, "values")[0]
+            task = self._engine.get_task(task_id)
+            if task:
+                self._engine._check_task(task)
+                self._add_log(f"[手动检查] {task.from_station}→{task.to_station}")
+                self._refresh_task_list()
+
+    def _remove_selected(self):
+        """删除选中的任务"""
+        for item in self._task_tree.selection():
+            task_id = self._task_tree.item(item, "values")[0]
+            task = self._engine.get_task(task_id)
+            if task and messagebox.askyesno("确认", f"确定要删除监控任务 {task.from_station}→{task.to_station}？"):
+                self._engine.remove_task(task_id)
+                self._task_tree.delete(item)
+                self._add_log(f"[删除] {task.from_station}→{task.to_station}")
+
+    def _remove_all_tasks(self):
+        """删除所有任务"""
+        if messagebox.askyesno("确认", "确定要清空所有监控任务？"):
+            for item in self._task_tree.get_children():
+                task_id = self._task_tree.item(item, "values")[0]
+                self._engine.remove_task(task_id)
+                self._task_tree.delete(item)
+            self._add_log("[系统] 已清空所有任务")
+
+    def _on_task_select(self, event):
+        """任务选择变化"""
+        sel = self._task_tree.selection()
+        self._remove_btn.config(state=tk.NORMAL if sel else tk.DISABLED)
+
+    def _show_task_menu(self, event):
+        """显示任务右键菜单"""
+        item = self._task_tree.identify_row(event.y)
+        if item:
+            self._task_tree.selection_set(item)
+            self._task_menu.post(event.x_root, event.y_root)
+
+    def _refresh_task_list(self):
+        """刷新任务列表"""
+        for item in self._task_tree.get_children():
+            task_id = self._task_tree.item(item, "values")[0]
+            task = self._engine.get_task(task_id)
+            if task:
+                self.update_task(task)
+
+    def _add_log(self, message: str):
+        """添加日志"""
+        self._log_text.configure(state=tk.NORMAL)
+        timestamp = datetime.now().strftime("%H:%M:%S")
+        self._log_text.insert(tk.END, f"[{timestamp}] {message}\n")
+        self._log_text.see(tk.END)
+        self._log_text.configure(state=tk.DISABLED)
+
+    def add_alert_log(self, changes: list[SeatChange]):
+        """添加告警日志"""
+        for ch in changes:
+            icon = {"new": "🆕", "increase": "📈", "decrease": "📉", "gone": "❌"}.get(ch.change_type, "")
+            msg = f"[余票变化] {icon} {ch.train_code} {ch.seat_name}: {ch.old_count} → {ch.new_count}"
+            self._add_log(msg)
+
+
+# ============================================================
+# 设置面板
+# ============================================================
+
+class SettingsPanel(ttk.Frame):
+    """设置面板"""
+
+    def __init__(self, parent, config: Config, api: TicketAPI, on_config_change=None, **kwargs):
+        super().__init__(parent, **kwargs)
+        self._config = config
+        self._api = api
+        self._on_config_change = on_config_change
+
+        self._create_widgets()
+        self._load_config()
+
+    def _create_widgets(self):
+        main = ttk.Frame(self)
+        main.pack(fill=tk.X, padx=20, pady=20)
+
+        # 浏览器选择
+        row1 = ttk.Frame(main)
+        row1.pack(fill=tk.X, pady=5)
+        ttk.Label(row1, text="浏览器:", font=(FONT_FAMILY, FONT_SIZE), width=12).pack(side=tk.LEFT)
+        self._browser_var = tk.StringVar(value="edge")
+        browser_combo = ttk.Combobox(
+            row1, textvariable=self._browser_var,
+            values=["chrome", "edge", "firefox", "opera", "brave"],
+            state="readonly", width=15,
+        )
+        browser_combo.pack(side=tk.LEFT)
+
+        ttk.Button(row1, text="重新加载Cookie", command=self._reload_cookies).pack(side=tk.LEFT, padx=(10, 0))
+
+        # 检查间隔
+        row2 = ttk.Frame(main)
+        row2.pack(fill=tk.X, pady=5)
+        ttk.Label(row2, text="监控间隔:", font=(FONT_FAMILY, FONT_SIZE), width=12).pack(side=tk.LEFT)
+        self._interval_var = tk.IntVar(value=30)
+        interval_spin = ttk.Spinbox(
+            row2, from_=10, to=600, increment=5,
+            textvariable=self._interval_var, width=8,
+        )
+        interval_spin.pack(side=tk.LEFT)
+        ttk.Label(row2, text="秒 (10-600)", font=(FONT_FAMILY, FONT_SIZE_SMALL)).pack(side=tk.LEFT, padx=5)
+
+        # 通知开关
+        row3 = ttk.Frame(main)
+        row3.pack(fill=tk.X, pady=5)
+        ttk.Label(row3, text="桌面通知:", font=(FONT_FAMILY, FONT_SIZE), width=12).pack(side=tk.LEFT)
+        self._notify_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(row3, variable=self._notify_var, text="启用Windows桌面通知").pack(side=tk.LEFT)
+
+        # 自动启动监控
+        row4 = ttk.Frame(main)
+        row4.pack(fill=tk.X, pady=5)
+        ttk.Label(row4, text="自动监控:", font=(FONT_FAMILY, FONT_SIZE), width=12).pack(side=tk.LEFT)
+        self._auto_monitor_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            row4, variable=self._auto_monitor_var,
+            text="查询后自动开始监控"
+        ).pack(side=tk.LEFT)
+
+        # 站点列表刷新
+        row5 = ttk.Frame(main)
+        row5.pack(fill=tk.X, pady=5)
+        ttk.Label(row5, text="站点列表:", font=(FONT_FAMILY, FONT_SIZE), width=12).pack(side=tk.LEFT)
+        ttk.Button(row5, text="刷新站点列表", command=self._refresh_stations).pack(side=tk.LEFT)
+
+        # 保存按钮
+        row6 = ttk.Frame(main)
+        row6.pack(fill=tk.X, pady=(20, 5))
+        ttk.Button(row6, text="💾 保存设置", command=self._save_config).pack(side=tk.LEFT)
+
+        # 登录状态
+        row7 = ttk.Frame(main)
+        row7.pack(fill=tk.X, pady=10)
+        self._login_status = ttk.Label(row7, text="登录状态: 检测中...", font=(FONT_FAMILY, FONT_SIZE))
+        self._login_status.pack(side=tk.LEFT)
+
+    def _load_config(self):
+        """加载配置到UI"""
+        self._browser_var.set(self._config.browser)
+        self._interval_var.set(self._config.check_interval)
+        self._notify_var.set(self._config.notifications_enabled)
+        self._auto_monitor_var.set(self._config.auto_start_monitor)
+
+    def _save_config(self):
+        """保存设置"""
+        self._config.browser = self._browser_var.get()
+        self._config.check_interval = self._interval_var.get()
+        self._config.notifications_enabled = self._notify_var.get()
+        self._config.auto_start_monitor = self._auto_monitor_var.get()
+        self._config.save()
+
+        if self._on_config_change:
+            self._on_config_change(self._config)
+
+        messagebox.showinfo("提示", "设置已保存")
+
+    def _reload_cookies(self):
+        """重新加载Cookie"""
+        try:
+            browser = self._browser_var.get()
+            self._api.browser = browser
+            self._api.load_cookies()
+            if self._api.check_login():
+                self._login_status.config(text="登录状态: ✅ 已登录", foreground="green")
+                messagebox.showinfo("成功", "Cookie加载成功，已登录")
+            else:
+                self._login_status.config(text="登录状态: ⚠ Cookie已加载但未登录", foreground="orange")
+                messagebox.showwarning("警告", "Cookie已加载，但未检测到登录状态，请确保浏览器中已登录12306")
+        except Exception as e:
+            self._login_status.config(text="登录状态: ❌ 加载失败", foreground="red")
+            messagebox.showerror("错误", f"加载Cookie失败:\n{e}")
+
+    def _refresh_stations(self):
+        """刷新站点列表"""
+        if self._api.refresh_stations():
+            messagebox.showinfo("成功", "站点列表已刷新")
+        else:
+            messagebox.showerror("错误", "站点列表刷新失败")
+
+    def update_login_status(self, logged_in: bool):
+        """更新登录状态显示"""
+        if logged_in:
+            self._login_status.config(text="登录状态: ✅ 已登录", foreground="green")
+        else:
+            self._login_status.config(text="登录状态: ❌ 未登录", foreground="red")
+
+
+# ============================================================
+# 主窗口
+# ============================================================
+
+class MainWindow:
+    """主应用程序窗口"""
+
+    def __init__(self, config: Config, api: TicketAPI, monitor_engine: MonitorEngine,
+                 event_queue: queue.Queue):
+        self._config = config
+        self._api = api
+        self._engine = monitor_engine
+        self._event_queue = event_queue
+
+        self._root = tk.Tk()
+        self._root.title("🚄 12306 火车票余票监测")
+        self._root.geometry(config.window_geometry)
+
+        # 设置图标（如果有的话）
+        try:
+            self._root.iconbitmap(default="train.ico")
+        except Exception:
+            pass
+
+        # 样式
+        self._setup_style()
+
+        # 创建界面
+        self._create_widgets()
+
+        # 启动队列轮询
+        self._poll_event_queue()
+
+        # 窗口关闭事件
+        self._root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _setup_style(self):
+        """配置ttk样式"""
+        style = ttk.Style()
+        style.theme_use("clam")
+
+        # 设置全局字体
+        style.configure(".", font=(FONT_FAMILY, FONT_SIZE))
+        style.configure("TButton", font=(FONT_FAMILY, FONT_SIZE))
+        style.configure("TLabel", font=(FONT_FAMILY, FONT_SIZE))
+        style.configure("TCheckbutton", font=(FONT_FAMILY, FONT_SIZE))
+        style.configure("TNotebook.Tab", font=(FONT_FAMILY, FONT_SIZE))
+
+    def _create_widgets(self):
+        """创建所有界面组件"""
+        # 标签页
+        self._notebook = ttk.Notebook(self._root)
+        self._notebook.pack(fill=tk.BOTH, expand=True)
+
+        # 查询标签页
+        self._query_tab = ttk.Frame(self._notebook)
+        self._notebook.add(self._query_tab, text="  车票查询  ")
+
+        self._query_panel = QueryPanel(
+            self._query_tab,
+            api=self._api,
+            on_query=self._on_query,
+        )
+        self._query_panel.pack(fill=tk.X)
+
+        self._result_panel = ResultPanel(
+            self._query_tab,
+            on_add_monitor=self._on_add_monitor,
+        )
+        self._result_panel.pack(fill=tk.BOTH, expand=True)
+
+        # 监控标签页
+        self._monitor_tab = ttk.Frame(self._notebook)
+        self._notebook.add(self._monitor_tab, text="  监控任务  ")
+
+        self._monitor_panel = MonitorPanel(
+            self._monitor_tab,
+            monitor_engine=self._engine,
+            config=self._config,
+        )
+        self._monitor_panel.pack(fill=tk.BOTH, expand=True)
+
+        # 设置标签页
+        self._settings_tab = ttk.Frame(self._notebook)
+        self._notebook.add(self._settings_tab, text="  设置  ")
+
+        self._settings_panel = SettingsPanel(
+            self._settings_tab,
+            config=self._config,
+            api=self._api,
+            on_config_change=self._on_config_change,
+        )
+        self._settings_panel.pack(fill=tk.BOTH, expand=True)
+
+        # 状态栏
+        self._status_bar = ttk.Frame(self._root, relief=tk.SUNKEN)
+        self._status_bar.pack(fill=tk.X, side=tk.BOTTOM)
+
+        self._status_label = ttk.Label(
+            self._status_bar, text="就绪",
+            font=(FONT_FAMILY, FONT_SIZE_SMALL),
+            padding=(10, 3),
+        )
+        self._status_label.pack(side=tk.LEFT)
+
+        self._time_label = ttk.Label(
+            self._status_bar, text="",
+            font=(FONT_FAMILY, FONT_SIZE_SMALL),
+            padding=(0, 3, 10, 3),
+        )
+        self._time_label.pack(side=tk.RIGHT)
+
+        # 启动状态栏时钟
+        self._update_clock()
+
+        # 菜单栏（必须在所有面板创建之后，因为菜单项引用了面板对象）
+        self._create_menu()
+
+    def _create_menu(self):
+        """创建菜单栏"""
+        menubar = tk.Menu(self._root)
+
+        # 文件菜单
+        file_menu = tk.Menu(menubar, tearoff=0)
+        file_menu.add_command(label="加载Cookie", command=self._reload_cookies)
+        file_menu.add_separator()
+        file_menu.add_command(label="退出", command=self._on_close)
+        menubar.add_cascade(label="文件", menu=file_menu)
+
+        # 监控菜单
+        monitor_menu = tk.Menu(menubar, tearoff=0)
+        monitor_menu.add_command(label="全部暂停", command=self._engine.pause_all)
+        monitor_menu.add_command(label="全部恢复", command=self._engine.resume_all)
+        monitor_menu.add_separator()
+        monitor_menu.add_command(label="清空所有任务", command=self._monitor_panel._remove_all_tasks)
+        menubar.add_cascade(label="监控", menu=monitor_menu)
+
+        # 帮助菜单
+        help_menu = tk.Menu(menubar, tearoff=0)
+        help_menu.add_command(label="使用说明", command=self._show_help)
+        help_menu.add_command(label="关于", command=self._show_about)
+        menubar.add_cascade(label="帮助", menu=help_menu)
+
+        self._root.config(menu=menubar)
+
+    # ================================================================
+    # 事件处理
+    # ================================================================
+
+    def _on_query(self, from_code: str, to_code: str, date: str):
+        """处理查询请求"""
+        self._set_status("查询中...")
+
+        # 在后台线程中执行查询，避免阻塞GUI
+        def do_query():
+            try:
+                result = self._api.query_tickets(date, from_code, to_code)
+                self._event_queue.put(("query_result", result))
+            except Exception as e:
+                self._event_queue.put(("query_error", str(e)))
+
+        threading.Thread(target=do_query, daemon=True).start()
+
+    def _on_add_monitor(self, selected_trains: list):
+        """将选中的车次加入监控"""
+        from_code, to_code, date, from_name, to_name = self._query_panel.get_query_params()
+
+        if not selected_trains:
+            return
+
+        # 创建监控任务
+        train_nos = [t["train_no"] for t in selected_trains]
+        task = create_monitor_task(
+            from_station=from_name,
+            to_station=to_name,
+            from_code=from_code,
+            to_code=to_code,
+            train_date=date,
+            target_trains=train_nos,
+            check_interval=self._config.check_interval,
+        )
+
+        # 添加到引擎
+        self._engine.add_task(task)
+
+        # 更新监控面板
+        self._monitor_panel.add_task(task)
+
+        # 如果引擎未启动，启动它
+        if not self._engine.is_alive():
+            self._engine.start()
+
+        # 切换到监控标签页
+        self._notebook.select(self._monitor_tab)
+
+        self._set_status(f"已添加监控: {', '.join(train_nos)}")
+
+    def _on_config_change(self, config: Config):
+        """配置变更"""
+        # 更新所有监控任务的间隔
+        for task in self._engine.get_all_tasks():
+            task.check_interval = config.check_interval
+            self._engine.update_task(task)
+
+    def _poll_event_queue(self):
+        """轮询事件队列（在主线程中调用）"""
+        try:
+            while True:
+                msg = self._event_queue.get_nowait()
+
+                if isinstance(msg, tuple):
+                    msg_type = msg[0]
+
+                    if msg_type == "query_result":
+                        self._handle_query_result(msg[1])
+                    elif msg_type == "query_error":
+                        self._handle_query_error(msg[1])
+                elif isinstance(msg, MonitorEvent):
+                    self._handle_monitor_event(msg)
+
+        except queue.Empty:
+            pass
+
+        # 重新调度
+        self._root.after(500, self._poll_event_queue)
+
+    def _handle_query_result(self, result: dict):
+        """处理查询结果"""
+        if result["success"]:
+            trains = result["trains"]
+            self._result_panel.display_results(trains)
+            self._set_status(f"查询完成，共 {len(trains)} 趟车次")
+
+            # 自动加入监控
+            if self._config.auto_start_monitor and trains:
+                # 暂不实现自动所有车次加入监控，太激进
+                pass
+        else:
+            error = result.get("error", "查询失败")
+            self._set_status(f"查询失败: {error}")
+            messagebox.showerror("查询失败", error)
+
+    def _handle_query_error(self, error: str):
+        """处理查询错误"""
+        self._set_status(f"查询错误: {error}")
+        messagebox.showerror("查询错误", error)
+
+    def _handle_monitor_event(self, event: MonitorEvent):
+        """处理监控事件"""
+        task = event.task
+
+        if event.event_type == MonitorEvent.EVENT_UPDATE:
+            self._monitor_panel.update_task(task)
+
+        elif event.event_type == MonitorEvent.EVENT_ALERT:
+            self._monitor_panel.update_task(task)
+            if event.changes:
+                self._monitor_panel.add_alert_log(event.changes)
+
+            # 桌面通知
+            if self._config.notifications_enabled and event.changes:
+                title, message = Notifier.format_alert(task, event.changes)
+                Notifier.show_toast(title, message)
+
+        elif event.event_type == MonitorEvent.EVENT_ERROR:
+            self._monitor_panel.update_task(task)
+            self._monitor_panel._add_log(f"[错误] {task.from_station}→{task.to_station}: {event.error_msg}")
+
+    # ================================================================
+    # 辅助方法
+    # ================================================================
+
+    def _reload_cookies(self):
+        """重新加载Cookie"""
+        try:
+            self._api.load_cookies()
+            logged_in = self._api.check_login()
+            self._settings_panel.update_login_status(logged_in)
+            if logged_in:
+                self._set_status("Cookie加载成功，已登录")
+                messagebox.showinfo("成功", "Cookie加载成功，已登录12306")
+            else:
+                self._set_status("Cookie已加载但未检测到登录状态")
+                messagebox.showwarning("警告", "Cookie已加载，但未检测到登录状态")
+        except Exception as e:
+            self._set_status(f"Cookie加载失败: {e}")
+            messagebox.showerror("错误", f"加载Cookie失败:\n{e}")
+
+    def _set_status(self, text: str):
+        """设置状态栏文本"""
+        self._status_label.config(text=text)
+
+    def _update_clock(self):
+        """更新状态栏时钟"""
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        self._time_label.config(text=now)
+        self._root.after(1000, self._update_clock)
+
+    def _show_help(self):
+        """显示使用说明"""
+        help_text = """12306 火车票余票监测 — 使用说明
+
+📌 基本流程:
+1. 启动本程序，会自动打开一个浏览器窗口
+2. 在浏览器窗口中登录 https://kyfw.12306.cn/
+3. 登录后在程序中点击"加载Cookie"（或等待自动加载）
+4. 在"车票查询"页面输入出发站和到达站
+5. 选择乘车日期，点击"查询车次"
+6. 在结果列表中勾选要监控的车次
+7. 点击"加入监控"开始监控
+
+🔍 站点搜索:
+- 支持中文站名搜索（如 "北京"）
+- 支持拼音首字母搜索（如 "bj"）
+
+📊 监控功能:
+- 在"监控任务"页面查看所有监控任务
+- 可暂停/恢复/删除单个任务
+- 支持设置检查间隔（10-600秒）
+- 检测到余票变化时自动弹出桌面通知
+
+⚙️ 设置:
+- 浏览器: 选择程序打开的浏览器（Edge/Chrome）
+- 监控间隔: 设置轮询检查的时间间隔
+- 桌面通知: 开关Windows桌面通知
+
+💡 关于Cookie:
+- 程序通过Playwright控制浏览器，通过CDP协议直接读取Cookie
+- 浏览器窗口保持打开，无需关闭，Session不会丢失
+- 登录状态持久化保存，重启程序无需重新登录
+- 如果提示未登录，请在打开的浏览器窗口中登录12306后重试
+
+⚠️ 注意事项:
+- 请勿关闭程序打开的浏览器窗口（可以最小化）
+- 请勿设置过短的检查间隔，避免被12306限制
+- 12306的API可能随时变更，如遇查询失败请反馈
+"""
+        dialog = tk.Toplevel(self._root)
+        dialog.title("使用说明")
+        dialog.geometry("550x500")
+        dialog.transient(self._root)
+
+        text = scrolledtext.ScrolledText(dialog, font=(FONT_FAMILY, FONT_SIZE), wrap=tk.WORD)
+        text.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+        text.insert(tk.END, help_text)
+        text.configure(state=tk.DISABLED)
+
+        ttk.Button(dialog, text="关闭", command=dialog.destroy).pack(pady=(0, 10))
+
+    def _show_about(self):
+        """显示关于对话框"""
+        about_text = (
+            "🚄 12306 火车票余票监测 v1.0\n\n"
+            "基于Python + tkinter + Playwright构建的桌面应用\n"
+            "通过CDP协议从浏览器实时提取Cookie，无需关闭浏览器\n\n"
+            "功能:\n"
+            "• 查询全国火车票\n"
+            "• 监控余票变化\n"
+            "• 桌面通知提醒\n"
+            "• 自定义检查间隔\n\n"
+            "⚠ 仅供个人使用，请勿用于商业目的"
+        )
+        messagebox.showinfo("关于", about_text)
+
+    def _on_close(self):
+        """窗口关闭处理"""
+        # 保存窗口几何信息
+        self._config.window_geometry = self._root.geometry()
+        self._config.save()
+
+        # 停止监控引擎
+        self._engine.stop()
+
+        # 等待引擎线程结束
+        if self._engine.is_alive():
+            self._engine.join(timeout=2.0)
+
+        # 关闭 Playwright 浏览器
+        try:
+            self._api.close_browser()
+        except Exception:
+            pass
+
+        # 销毁窗口
+        self._root.destroy()
+
+    def run(self):
+        """运行主循环"""
+        # 尝试加载Cookie
+        try:
+            self._api.load_cookies()
+            logged_in = self._api.check_login()
+            self._settings_panel.update_login_status(logged_in)
+            if logged_in:
+                self._set_status("就绪 - 已登录12306")
+            else:
+                self._set_status("就绪 - 未检测到登录状态，请在设置中重新加载Cookie")
+        except Exception as e:
+            self._settings_panel.update_login_status(False)
+            self._set_status(f"Cookie加载失败: {e}")
+            # 不阻塞启动，用户可以在设置中手动重试
+            error_msg = (
+                f"无法自动加载12306 Cookie:\n{e}\n\n"
+                "请确保:\n"
+                "1. 已安装 playwright: pip install playwright && playwright install chromium\n"
+                "2. 在弹出的浏览器窗口中登录 12306.cn\n\n"
+                "您可以在[设置]页面重新加载Cookie或更换浏览器。"
+            )
+            self._root.after(500, lambda m=error_msg: messagebox.showwarning(
+                "Cookie加载失败", m
+            ))
+
+        # 启动主循环
+        self._root.mainloop()
