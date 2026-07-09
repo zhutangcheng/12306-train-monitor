@@ -1228,6 +1228,11 @@ class MainWindow:
         # 系统托盘图标
         self._tray_icon = None
         self._quitting = False  # 真正退出标志
+
+        # 绑定虚拟事件（线程安全，供 pystray 子线程回调使用）
+        self._root.bind("<<ShowWindow>>", lambda e: self._do_show_window())
+        self._root.bind("<<DestroyWindow>>", lambda e: self._root.destroy())
+
         if _TRAY_AVAILABLE:
             self._setup_tray()
 
@@ -1596,8 +1601,8 @@ class MainWindow:
 
     def _show_window(self, icon=None, item=None):
         """从托盘恢复显示窗口"""
-        # pystray 回调在子线程中，需要调度到主线程
-        self._root.after(0, self._do_show_window)
+        # pystray 回调在子线程中，用 event_generate 线程安全地调度到主线程
+        self._root.event_generate("<<ShowWindow>>")
 
     def _do_show_window(self):
         """主线程中执行窗口显示"""
@@ -1639,8 +1644,8 @@ class MainWindow:
         except Exception:
             pass
 
-        # 销毁窗口
-        self._root.after(0, self._root.destroy)
+        # 销毁窗口（event_generate 线程安全）
+        self._root.event_generate("<<DestroyWindow>>")
 
     def run(self):
         """运行主循环"""
