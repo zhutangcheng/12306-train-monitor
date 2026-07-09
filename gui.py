@@ -433,7 +433,7 @@ class ResultPanel(ttk.Frame):
         tree_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=5)
 
         # 创建Treeview
-        columns = ["check", "train_no", "type", "time_range", "duration", "from_station", "to_station"]
+        columns = ["check", "train_no", "type", "station_route", "time_display", "duration"]
         # 添加座位列
         for sk in self.DEFAULT_SEAT_COLUMNS:
             columns.append(f"seat_{sk}")
@@ -450,10 +450,9 @@ class ResultPanel(ttk.Frame):
             "check": ("选择", 40),
             "train_no": ("车次", 80),
             "type": ("类型", 50),
-            "time_range": ("出发 → 到达", 130),
+            "station_route": ("出发站 → 到达站", 160),
+            "time_display": ("发时 → 到时", 110),
             "duration": ("历时", 70),
-            "from_station": ("出发站", 80),
-            "to_station": ("到达站", 80),
         }
         seat_names = {sk: SEAT_TYPE_MAP.get(sk, sk) for sk in self.DEFAULT_SEAT_COLUMNS}
         for sk in self.DEFAULT_SEAT_COLUMNS:
@@ -464,7 +463,7 @@ class ResultPanel(ttk.Frame):
             self._tree.column(col_id, width=width, anchor=tk.CENTER, minwidth=width)
 
         # 特殊对齐
-        self._tree.column("time_range", anchor=tk.CENTER)
+        self._tree.column("time_display", anchor=tk.CENTER)
         self._tree.column("train_no", anchor=tk.CENTER)
 
         # 滚动条
@@ -528,18 +527,18 @@ class ResultPanel(ttk.Frame):
             train_no = train["train_no"]
             self._check_vars[train_no] = tk.BooleanVar(value=False)
 
-            # 时间显示
-            time_range = f"{train['start_time']} → {train['arrive_time']}"
+            # 站点路线和时间
+            station_route = f"{train.get('from_station', '')} → {train.get('to_station', '')}"
+            time_display = f"{train['start_time']} → {train['arrive_time']}"
 
             # 基本值
             values = [
                 "☐",
                 train_no,
                 train.get("train_type_name", ""),
-                time_range,
+                station_route,
+                time_display,
                 train.get("duration_str", train.get("duration", "")),
-                train.get("from_station", ""),
-                train.get("to_station", ""),
             ]
 
             # 座位值 + 计算行级别颜色标签
@@ -740,7 +739,7 @@ class MonitorPanel(ttk.Frame):
         detail_frame.pack(fill=tk.BOTH, expand=False, padx=10, pady=(5, 0))
 
         # 详情面板中的 Treeview
-        detail_columns = ["d_train_no", "d_type", "d_time", "d_duration"]
+        detail_columns = ["d_train_no", "d_type", "d_route", "d_time", "d_duration"]
         for sk in self.DETAIL_SEAT_COLUMNS:
             detail_columns.append(f"d_seat_{sk}")
 
@@ -754,7 +753,8 @@ class MonitorPanel(ttk.Frame):
         d_col_config = {
             "d_train_no": ("车次", 70),
             "d_type": ("类型", 40),
-            "d_time": ("出发→到达", 110),
+            "d_route": ("出发站 → 到达站", 140),
+            "d_time": ("发时 → 到时", 100),
             "d_duration": ("历时", 60),
         }
         seat_names = {sk: SEAT_TYPE_MAP.get(sk, sk) for sk in self.DETAIL_SEAT_COLUMNS}
@@ -767,6 +767,7 @@ class MonitorPanel(ttk.Frame):
 
         self._detail_tree.column("d_train_no", anchor=tk.CENTER)
         self._detail_tree.column("d_time", anchor=tk.CENTER)
+        self._detail_tree.column("d_route", anchor=tk.CENTER)
 
         dv_scrollbar = ttk.Scrollbar(detail_frame, orient=tk.VERTICAL, command=self._detail_tree.yview)
         self._detail_tree.configure(yscrollcommand=dv_scrollbar.set)
@@ -949,12 +950,14 @@ class MonitorPanel(ttk.Frame):
 
         for train in trains:
             seats = train.get("seats", {})
-            time_range = f"{train.get('start_time', '')} → {train.get('arrive_time', '')}"
+            station_route = f"{train.get('from_station', '')} → {train.get('to_station', '')}"
+            time_display = f"{train.get('start_time', '')} → {train.get('arrive_time', '')}"
 
             values = [
                 train.get("train_no", ""),
                 train.get("train_type_name", ""),
-                time_range,
+                station_route,
+                time_display,
                 train.get("duration_str", train.get("duration", "")),
             ]
 
