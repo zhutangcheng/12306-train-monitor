@@ -18,6 +18,37 @@ from monitor import (
     create_monitor_task,
 )
 
+# 系统托盘相关
+try:
+    import pystray
+    from PIL import Image, ImageDraw, ImageFont
+    _TRAY_AVAILABLE = True
+except ImportError:
+    _TRAY_AVAILABLE = False
+
+
+def _create_tray_icon_image():
+    """创建系统托盘图标（蓝色圆底 + '票' 字）"""
+    image = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    # 蓝色圆形背景
+    draw.ellipse([4, 4, 60, 60], fill="#1976D2")
+    # 白色文字
+    try:
+        font = ImageFont.truetype("C:/Windows/Fonts/msyh.ttc", 30)
+    except Exception:
+        try:
+            font = ImageFont.truetype("C:/Windows/Fonts/simsun.ttc", 30)
+        except Exception:
+            font = ImageFont.load_default()
+    bbox = draw.textbbox((0, 0), "票", font=font)
+    tw = bbox[2] - bbox[0]
+    th = bbox[3] - bbox[1]
+    x = (64 - tw) // 2
+    y = (64 - th) // 2 - 2
+    draw.text((x, y), "票", fill="white", font=font)
+    return image
+
 
 # ============================================================
 # 样式常量
@@ -402,7 +433,7 @@ class ResultPanel(ttk.Frame):
         tree_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=5)
 
         # 创建Treeview
-        columns = ["check", "train_no", "type", "time_range", "duration", "from_station", "to_station"]
+        columns = ["check", "train_no", "type", "station_route", "time_display", "duration"]
         # 添加座位列
         for sk in self.DEFAULT_SEAT_COLUMNS:
             columns.append(f"seat_{sk}")
@@ -419,10 +450,9 @@ class ResultPanel(ttk.Frame):
             "check": ("选择", 40),
             "train_no": ("车次", 80),
             "type": ("类型", 50),
-            "time_range": ("出发 → 到达", 130),
+            "station_route": ("出发站 → 到达站", 160),
+            "time_display": ("发时 → 到时", 110),
             "duration": ("历时", 70),
-            "from_station": ("出发站", 80),
-            "to_station": ("到达站", 80),
         }
         seat_names = {sk: SEAT_TYPE_MAP.get(sk, sk) for sk in self.DEFAULT_SEAT_COLUMNS}
         for sk in self.DEFAULT_SEAT_COLUMNS:
@@ -433,7 +463,7 @@ class ResultPanel(ttk.Frame):
             self._tree.column(col_id, width=width, anchor=tk.CENTER, minwidth=width)
 
         # 特殊对齐
-        self._tree.column("time_range", anchor=tk.CENTER)
+        self._tree.column("time_display", anchor=tk.CENTER)
         self._tree.column("train_no", anchor=tk.CENTER)
 
         # 滚动条
@@ -508,18 +538,18 @@ class ResultPanel(ttk.Frame):
             train_no = train["train_no"]
             self._check_vars[train_no] = tk.BooleanVar(value=False)
 
-            # 时间显示
-            time_range = f"{train['start_time']} → {train['arrive_time']}"
+            # 站点路线和时间
+            station_route = f"{train.get('from_station', '')} → {train.get('to_station', '')}"
+            time_display = f"{train['start_time']} → {train['arrive_time']}"
 
             # 基本值
             values = [
                 "☐",
                 train_no,
                 train.get("train_type_name", ""),
-                time_range,
+                station_route,
+                time_display,
                 train.get("duration_str", train.get("duration", "")),
-                train.get("from_station", ""),
-                train.get("to_station", ""),
             ]
 
             # 座位值 + 计算行级别颜色标签
@@ -650,10 +680,14 @@ class ResultPanel(ttk.Frame):
 class MonitorPanel(ttk.Frame):
     """监控任务管理面板"""
 
+    # 详情面板显示的座位列 (简化版，展示核心座位)
+    DETAIL_SEAT_COLUMNS = ["swz", "zy", "ze", "rw", "yw", "yz", "wz"]
+
     def __init__(self, parent, monitor_engine: MonitorEngine, config: Config, **kwargs):
         super().__init__(parent, **kwargs)
         self._engine = monitor_engine
         self._config = config
+        self._task_trains: dict[str, list] = {}  # task_id → 最近查到的车次数据
 
         self._create_widgets()
 
@@ -722,13 +756,69 @@ class MonitorPanel(ttk.Frame):
         self._task_menu.add_command(label="删除", command=self._remove_selected)
         self._task_tree.bind("<Button-3>", self._show_task_menu)
 
+        # 当前余票详情面板
+        detail_frame = ttk.LabelFrame(self, text="当前余票（选中任务后显示）", padding=5)
+        detail_frame.pack(fill=tk.BOTH, expand=False, padx=10, pady=(5, 0))
+
+        # 详情面板中的 Treeview
+        detail_columns = ["d_train_no", "d_type", "d_route", "d_time", "d_duration"]
+        for sk in self.DETAIL_SEAT_COLUMNS:
+            detail_columns.append(f"d_seat_{sk}")
+
+        self._detail_tree = ttk.Treeview(
+            detail_frame,
+            columns=detail_columns,
+            show="headings",
+            height=4,
+        )
+
+        d_col_config = {
+            "d_train_no": ("车次", 70),
+            "d_type": ("类型", 40),
+            "d_route": ("出发站 → 到达站", 140),
+            "d_time": ("发时 → 到时", 100),
+            "d_duration": ("历时", 60),
+        }
+        seat_names = {sk: SEAT_TYPE_MAP.get(sk, sk) for sk in self.DETAIL_SEAT_COLUMNS}
+        for sk in self.DETAIL_SEAT_COLUMNS:
+            d_col_config[f"d_seat_{sk}"] = (seat_names[sk], 55)
+
+        for col_id, (title, width) in d_col_config.items():
+            self._detail_tree.heading(col_id, text=title)
+            self._detail_tree.column(col_id, width=width, anchor=tk.CENTER, minwidth=width)
+
+        self._detail_tree.column("d_train_no", anchor=tk.CENTER)
+        self._detail_tree.column("d_time", anchor=tk.CENTER)
+        self._detail_tree.column("d_route", anchor=tk.CENTER)
+
+        dv_scrollbar = ttk.Scrollbar(detail_frame, orient=tk.VERTICAL, command=self._detail_tree.yview)
+        self._detail_tree.configure(yscrollcommand=dv_scrollbar.set)
+        self._detail_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        dv_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+
+        # 详情面板的行颜色标签
+        self._detail_tree.tag_configure("d_available", background="#c8e6c9", foreground="#1b5e20")
+        self._detail_tree.tag_configure("d_limited", background="#fff9c4", foreground="#e65100")
+        self._detail_tree.tag_configure("d_soldout", background="#ffcdd2", foreground="#b71c1c")
+        self._detail_tree.tag_configure("d_na", background="#f5f5f5", foreground="#9e9e9e")
+
+        # 详情面板空状态提示
+        self._detail_empty_label = ttk.Label(
+            detail_frame,
+            text="点击上方任务查看该路线的实时余票",
+            font=(FONT_FAMILY, FONT_SIZE_SMALL),
+            foreground="gray",
+        )
+        self._detail_empty_label.pack(fill=tk.X, pady=10)
+        self._detail_empty_label.lift()  # 暂时覆盖 Treeview
+
         # 监控日志
         log_frame = ttk.LabelFrame(self, text="监控日志", padding=5)
         log_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=(5, 10))
 
         self._log_text = scrolledtext.ScrolledText(
             log_frame,
-            height=8,
+            height=6,
             font=(FONT_FAMILY, FONT_SIZE_SMALL),
             wrap=tk.WORD,
             state=tk.DISABLED,
@@ -790,9 +880,12 @@ class MonitorPanel(ttk.Frame):
 
     def remove_task(self, task_id: str):
         """移除任务"""
+        self._task_trains.pop(task_id, None)  # 清理缓存的车次数据
         for item in self._task_tree.get_children():
             if self._task_tree.item(item, "values")[0] == task_id:
                 self._task_tree.delete(item)
+                # 如果正在展示该任务，清空详情面板
+                self._clear_detail()
                 return
 
     def _toggle_pause(self):
@@ -838,7 +931,9 @@ class MonitorPanel(ttk.Frame):
             if task and messagebox.askyesno("确认", f"确定要删除监控任务 {task.from_station}→{task.to_station}？"):
                 self._engine.remove_task(task_id)
                 self._task_tree.delete(item)
+                self._task_trains.pop(task_id, None)
                 self._add_log(f"[删除] {task.from_station}→{task.to_station}")
+        self._clear_detail()
 
     def _remove_all_tasks(self):
         """删除所有任务"""
@@ -847,12 +942,106 @@ class MonitorPanel(ttk.Frame):
                 task_id = self._task_tree.item(item, "values")[0]
                 self._engine.remove_task(task_id)
                 self._task_tree.delete(item)
+            self._task_trains.clear()
+            self._clear_detail()
             self._add_log("[系统] 已清空所有任务")
 
     def _on_task_select(self, event):
-        """任务选择变化"""
+        """任务选择变化 → 更新详情面板"""
         sel = self._task_tree.selection()
         self._remove_btn.config(state=tk.NORMAL if sel else tk.DISABLED)
+        if sel:
+            task_id = self._task_tree.item(sel[0], "values")[0]
+            self._show_task_detail(task_id)
+        else:
+            self._clear_detail()
+
+    def _show_task_detail(self, task_id: str):
+        """在详情面板中展示指定任务的当前余票"""
+        trains = self._task_trains.get(task_id)
+        if not trains:
+            self._clear_detail("该任务暂未查询到车次数据")
+            return
+
+        # 隐藏空状态提示
+        self._detail_empty_label.pack_forget()
+
+        # 清空详情 Treeview
+        for item in self._detail_tree.get_children():
+            self._detail_tree.delete(item)
+
+        for train in trains:
+            seats = train.get("seats", {})
+            station_route = f"{train.get('from_station', '')} → {train.get('to_station', '')}"
+            time_display = f"{train.get('start_time', '')} → {train.get('arrive_time', '')}"
+
+            values = [
+                train.get("train_no", ""),
+                train.get("train_type_name", ""),
+                station_route,
+                time_display,
+                train.get("duration_str", train.get("duration", "")),
+            ]
+
+            # 计算行标签
+            has_plenty = False
+            has_limited = False
+            has_any = False
+            for sk in self.DETAIL_SEAT_COLUMNS:
+                seat = seats.get(sk)
+                if seat is None:
+                    values.append("—")
+                elif seat.get("available"):
+                    has_any = True
+                    count = seat.get("count", "")
+                    if count == "有":
+                        values.append("有")
+                        has_plenty = True
+                    elif count.isdigit():
+                        num = int(count)
+                        values.append(f"{num}张")
+                        if num > 10:
+                            has_plenty = True
+                        else:
+                            has_limited = True
+                    else:
+                        values.append(str(count))
+                else:
+                    values.append("无")
+
+            if not train.get("can_buy", True):
+                tag = ("d_na",)
+            elif has_plenty:
+                tag = ("d_available",)
+            elif has_limited:
+                tag = ("d_limited",)
+            elif has_any:
+                tag = ("d_available",)
+            else:
+                tag = ("d_soldout",)
+
+            self._detail_tree.insert("", tk.END, values=values, tags=tag)
+
+    def _clear_detail(self, msg: str = "点击上方任务查看该路线的实时余票"):
+        """清空详情面板"""
+        for item in self._detail_tree.get_children():
+            self._detail_tree.delete(item)
+        self._detail_empty_label.config(text=msg)
+        self._detail_empty_label.pack(fill=tk.X, pady=10)
+
+    def update_trains_data(self, task_id: str, trains: list):
+        """
+        由外部调用：更新某任务的实时车次数据。
+        如果该任务当前在详情面板中展示，则同步刷新。
+        """
+        self._task_trains[task_id] = trains
+
+        # 如果该任务正在详情面板中展示，刷新显示
+        sel = self._task_tree.selection()
+        if sel:
+            selected_id = self._task_tree.item(sel[0], "values")[0]
+            if selected_id == task_id:
+                self._show_task_detail(task_id)
 
     def _show_task_menu(self, event):
         """显示任务右键菜单"""
@@ -1058,10 +1247,21 @@ class MainWindow:
         # 创建界面
         self._create_widgets()
 
+        # 系统托盘图标
+        self._tray_icon = None
+        self._quitting = False  # 真正退出标志
+
+        # 绑定虚拟事件（线程安全，供 pystray 子线程回调使用）
+        self._root.bind("<<ShowWindow>>", lambda e: self._do_show_window())
+        self._root.bind("<<DestroyWindow>>", lambda e: self._root.destroy())
+
+        if _TRAY_AVAILABLE:
+            self._setup_tray()
+
         # 启动队列轮询
         self._poll_event_queue()
 
-        # 窗口关闭事件
+        # 窗口关闭事件 → 最小化到托盘
         self._root.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _setup_style(self):
@@ -1167,7 +1367,8 @@ class MainWindow:
         file_menu = tk.Menu(menubar, tearoff=0)
         file_menu.add_command(label="加载Cookie", command=self._reload_cookies)
         file_menu.add_separator()
-        file_menu.add_command(label="退出", command=self._on_close)
+        file_menu.add_command(label="最小化到托盘", command=self._on_close)
+        file_menu.add_command(label="退出程序", command=self._quit_app)
         menubar.add_cascade(label="文件", menu=file_menu)
 
         # 监控菜单
@@ -1228,6 +1429,8 @@ class MainWindow:
 
         # 更新监控面板
         self._monitor_panel.add_task(task)
+        # 把当前查询结果的车次数据同步到监控面板
+        self._monitor_panel.update_trains_data(task.task_id, selected_trains)
 
         # 如果引擎未启动，启动它
         if not self._engine.is_alive():
@@ -1292,6 +1495,10 @@ class MainWindow:
         """处理监控事件"""
         task = event.task
 
+        # 总是把实时车次数据同步到监控面板的详情视图
+        if event.trains:
+            self._monitor_panel.update_trains_data(task.task_id, event.trains)
+
         if event.event_type == MonitorEvent.EVENT_UPDATE:
             self._monitor_panel.update_task(task)
 
@@ -1344,7 +1551,7 @@ class MainWindow:
         help_text = """12306 火车票余票监测 — 使用说明
 
 📌 基本流程:
-1. 启动本程序，会自动打开一个浏览器窗口
+1. 启动本程序，会自动打开一个浏览器窗口(自动最小化)
 2. 在浏览器窗口中登录 https://kyfw.12306.cn/
 3. 登录后在程序中点击"加载Cookie"（或等待自动加载）
 4. 在"车票查询"页面输入出发站和到达站
@@ -1358,9 +1565,16 @@ class MainWindow:
 
 📊 监控功能:
 - 在"监控任务"页面查看所有监控任务
+- 点击任务可查看该路线的当前余票详情(实时刷新)
+- 绿色=有票充足 黄色=余票紧张 红色=售罄
 - 可暂停/恢复/删除单个任务
 - 支持设置检查间隔（10-600秒）
 - 检测到余票变化时自动弹出桌面通知
+
+🖥️ 系统托盘:
+- 关闭窗口 = 最小化到系统托盘，后台持续监控
+- 右键托盘图标选择"显示窗口"恢复
+- 选择"退出程序"彻底关闭
 
 ⚙️ 设置:
 - 浏览器: 选择程序打开的浏览器（Edge/Chrome）
@@ -1393,28 +1607,69 @@ class MainWindow:
     def _show_about(self):
         """显示关于对话框"""
         about_text = (
-            "🚄 12306 火车票余票监测 v1.0\n\n"
+            "🚄 12306 火车票余票监测 v1.1\n\n"
             "基于Python + tkinter + Playwright构建的桌面应用\n"
             "通过CDP协议从浏览器实时提取Cookie，无需关闭浏览器\n\n"
             "功能:\n"
             "• 查询全国火车票\n"
-            "• 监控余票变化\n"
+            "• 监控余票变化（实时查看当前余票）\n"
             "• 桌面通知提醒\n"
+            "• 关闭窗口最小化到系统托盘，后台持续监控\n"
             "• 自定义检查间隔\n\n"
             "⚠ 仅供个人使用，请勿用于商业目的"
         )
         messagebox.showinfo("关于", about_text)
 
+    def _setup_tray(self):
+        """创建系统托盘图标和菜单"""
+        if not _TRAY_AVAILABLE:
+            return
+        image = _create_tray_icon_image()
+        menu = pystray.Menu(
+            pystray.MenuItem("显示窗口", self._show_window, default=True),
+            pystray.MenuItem("退出程序", self._quit_app),
+        )
+        self._tray_icon = pystray.Icon(
+            "12306_monitor", image, "12306 火车票余票监测", menu
+        )
+        threading.Thread(target=self._tray_icon.run, daemon=True).start()
+
+    def _show_window(self, icon=None, item=None):
+        """从托盘恢复显示窗口"""
+        # pystray 回调在子线程中，用 event_generate 线程安全地调度到主线程
+        self._root.event_generate("<<ShowWindow>>")
+
+    def _do_show_window(self):
+        """主线程中执行窗口显示"""
+        self._root.deiconify()
+        self._root.lift()
+        self._root.focus_force()
+
     def _on_close(self):
-        """窗口关闭处理"""
+        """窗口关闭处理 → 最小化到托盘（而非退出）"""
         # 保存窗口几何信息
         self._config.window_geometry = self._root.geometry()
         self._config.save()
 
+        if _TRAY_AVAILABLE and self._tray_icon and not self._quitting:
+            # 最小化到托盘
+            self._root.withdraw()
+            self._set_status("程序已最小化到系统托盘")
+        else:
+            # 没有托盘或正在退出，执行完整清理
+            self._quit_app()
+
+    def _quit_app(self, icon=None, item=None):
+        """真正退出程序"""
+        self._quitting = True
+
+        # 停止托盘图标
+        if self._tray_icon:
+            self._tray_icon.stop()
+            self._tray_icon = None
+
         # 停止监控引擎
         self._engine.stop()
-
-        # 等待引擎线程结束
         if self._engine.is_alive():
             self._engine.join(timeout=2.0)
 
@@ -1424,8 +1679,8 @@ class MainWindow:
         except Exception:
             pass
 
-        # 销毁窗口
-        self._root.destroy()
+        # 销毁窗口（event_generate 线程安全）
+        self._root.event_generate("<<DestroyWindow>>")
 
     def run(self):
         """运行主循环"""

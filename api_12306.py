@@ -54,20 +54,20 @@ SEAT_TYPE_MAP = {
     "gg": "高包",
 }
 
-# 座位类型对应的结果字段位置（常见版本，字段索引从0开始）
-# 不同12306版本位置可能有偏移，需要动态探测
+# 座位类型对应的结果字段位置（新版 12306 API 字段索引）
+# 参考: otn/leftTicket/queryX 返回的 data.result
 SEAT_FIELD_POSITIONS = {
-    "swz": 30,  # 商务座
-    "tz": 31,   # 特等座
-    "zy": 32,   # 一等座
-    "ze": 33,   # 二等座
-    "gr": 34,   # 高级软卧
-    "rw": 35,   # 软卧
-    "yw": 36,   # 硬卧
-    "rz": 37,   # 软座
-    "yz": 38,   # 硬座
-    "wz": 39,   # 无座
-    "dw": 40,   # 动卧
+    "swz": 25,  # 商务座/特等座
+    "tz": 25,   # 特等座
+    "zy": 31,   # 一等座
+    "ze": 30,   # 二等座
+    "gr": 24,   # 高级软卧/动卧
+    "rw": 23,   # 软卧/一人软包
+    "yw": 28,   # 硬卧
+    "rz": 37,   # 软座（兼容）
+    "yz": 29,   # 硬座
+    "wz": 26,   # 无座
+    "dw": 33,   # 动卧
     "qt": 41,   # 其他
 }
 
@@ -735,16 +735,22 @@ class TicketAPI:
         """
         解析单条车次结果（管道分隔字符串）
 
-        结果字段参考:
-        0: secretStr
-        2: station_train_code (车次)
-        3: start_station_telecode
-        4: end_station_telecode
-        5: from_station_telecode
-        6: to_station_telecode
-        7: start_time
-        8: arrive_time
-        9: duration (历时)
+        结果字段参考 (新版 12306 API):
+        0:  secretStr
+        1:  预订标识
+        2:  train_no (内部编码)
+        3:  station_train_code (显示车次号)
+        4:  start_station_telecode (始发站)
+        5:  end_station_telecode (终到站)
+        6:  from_station_telecode (出发站-上车)
+        7:  to_station_telecode (到达站-下车)
+        8:  start_time (出发时间)
+        9:  arrive_time (到达时间)
+        10: duration (历时)
+        11: can_buy (能否购买)
+        12: 是否显示预订按钮
+        13: 校验字符串
+        14: 列车始发日期
         ...
 
         Args:
@@ -760,17 +766,17 @@ class TicketAPI:
         try:
             # 基本信息
             secret = fields[0]
-            train_no = fields[2] if len(fields) > 2 else ""
-            from_code = fields[5] if len(fields) > 5 else ""
-            to_code = fields[6] if len(fields) > 6 else ""
-            start_time = fields[7] if len(fields) > 7 else ""
-            arrive_time = fields[8] if len(fields) > 8 else ""
-            duration = fields[9] if len(fields) > 9 else ""
-            can_buy = fields[10] if len(fields) > 10 else ""
+            train_no = fields[3] if len(fields) > 3 else ""
+            from_code = fields[6] if len(fields) > 6 else ""
+            to_code = fields[7] if len(fields) > 7 else ""
+            start_time = fields[8] if len(fields) > 8 else ""
+            arrive_time = fields[9] if len(fields) > 9 else ""
+            duration = fields[10] if len(fields) > 10 else ""
+            can_buy = fields[11] if len(fields) > 11 else ""
 
             # 始发站和终到站
-            start_station_code = fields[3] if len(fields) > 3 else ""
-            end_station_code = fields[4] if len(fields) > 4 else ""
+            start_station_code = fields[4] if len(fields) > 4 else ""
+            end_station_code = fields[5] if len(fields) > 5 else ""
 
             # 历时格式调整（如 "04:30" -> "4小时30分"）
             duration_str = self._format_duration(duration)
