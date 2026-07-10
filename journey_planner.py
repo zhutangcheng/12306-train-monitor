@@ -1,0 +1,602 @@
+"""
+旅途规划模块
+根据乘车时长和用户身份，生成个性化的乘车时间安排
+包括：活动安排、健康提醒、学习建议等
+"""
+import json
+from dataclasses import dataclass, field
+from typing import Optional
+
+
+# ============================================================
+# 数据模型
+# ============================================================
+
+@dataclass
+class Activity:
+    """单个活动"""
+    name: str               # 活动名称
+    duration_minutes: int   # 建议时长（分钟）
+    category: str           # 类别标识
+    icon: str               # emoji 图标
+    description: str        # 详细描述
+    color: str              # 时间轴颜色（hex）
+
+
+@dataclass
+class JourneyPlan:
+    """完整的旅途规划"""
+    total_duration_minutes: int
+    activities: list[Activity]
+    reminders: list[str]        # 全程提醒事项
+    profile_name: str            # 用户身份名称
+    profile_icon: str            # 用户身份图标
+
+    def total_planned_minutes(self) -> int:
+        """所有活动总时长"""
+        return sum(a.duration_minutes for a in self.activities)
+
+
+@dataclass
+class IdentityProfile:
+    """身份预设"""
+    id: str
+    name: str
+    icon: str
+    description: str
+    activity_pool: list[Activity]   # 该身份的候选活动池
+
+
+# ============================================================
+# 活动类别颜色映射
+# ============================================================
+
+CATEGORY_COLORS = {
+    "head_tail":    "#ECEFF1",  # 灰色 - 头尾固定
+    "entertainment": "#E3F2FD",  # 蓝色 - 娱乐
+    "learning":      "#E8F5E9",  # 绿色 - 学习
+    "health":        "#FFF3E0",  # 橙色 - 健康
+    "rest":          "#F3E5F5",  # 紫色 - 休息
+    "audio":         "#E0F7FA",  # 青色 - 音频
+    "creative":      "#FFF9C4",  # 黄色 - 创意
+    "social":        "#FCE4EC",  # 粉色 - 社交
+    "food":          "#FFECB3",  # 琥珀 - 饮食
+}
+
+CATEGORY_NAMES = {
+    "head_tail":     "固定",
+    "entertainment": "娱乐",
+    "learning":      "学习",
+    "health":        "健康",
+    "rest":          "休息",
+    "audio":         "音频",
+    "creative":      "创意",
+    "social":        "社交",
+    "food":          "饮食",
+}
+
+
+# ============================================================
+# 通用活动（所有身份共享）
+# ============================================================
+
+def _make_activity(name, duration, category, icon, description):
+    """工厂函数：创建 Activity 并自动填充颜色"""
+    return Activity(
+        name=name,
+        duration_minutes=duration,
+        category=category,
+        icon=icon,
+        description=description,
+        color=CATEGORY_COLORS.get(category, "#ECEFF1"),
+    )
+
+
+COMMON_ACTIVITIES = {
+    "settle":      _make_activity("安顿就座，整理行李", 5, "head_tail",
+                                  "🧳", "找到座位、放好行李、调整座椅、拿出旅途用品"),
+    "disembark":   _make_activity("下车准备，检查物品", 10, "head_tail",
+                                  "📋", "提前收拾行李、检查随身物品、确认下车站台信息"),
+    "movie":       _make_activity("看一部电影 🎬", 120, "entertainment",
+                                  "🎬", "推荐提前在手机/平板下载好影片，带上耳机享受沉浸式观影体验"),
+    "music":       _make_activity("听音乐放松", 30, "audio",
+                                  "🎧", "戴上耳机，听喜欢的歌单或有声书，放空大脑"),
+    "stretch":     _make_activity("起身活动 + 拉伸 + 喝水 💧", 5, "health",
+                                  "🧘", "站起来走动一下，做颈部/肩部拉伸，喝几口水补充水分"),
+    "meal":        _make_activity("用餐 / 吃零食", 20, "food",
+                                  "🍽️", "享用自带的食物或车上售卖餐食，补充能量"),
+    "nap":         _make_activity("闭眼小憩", 25, "rest",
+                                  "😴", "戴上眼罩闭眼休息，让身体和眼睛得到放松"),
+    "scenery":     _make_activity("看看窗外风景", 10, "rest",
+                                  "🪟", "放下手机，欣赏沿途风景，让思绪自由飘荡"),
+    "podcast":     _make_activity("听播客/有声书", 30, "audio",
+                                  "🎧", "选择感兴趣的播客节目或热门有声书"),
+}
+
+
+# ============================================================
+# 身份特定活动池
+# ============================================================
+
+STUDENT_ACTIVITIES = [
+    _make_activity("背英语单词 📝", 30, "learning",
+                   "📝", "利用乘车时间背单词，推荐 Anki/墨墨背单词 App，离线可用"),
+    _make_activity("看 MOOC 网课", 60, "learning",
+                   "💻", "提前下载好课程视频，在车上学习一门新技能"),
+    _make_activity("读专业书/课本", 45, "learning",
+                   "📖", "阅读专业相关的书籍或课本，做好笔记"),
+    _make_activity("听英语播客", 30, "audio",
+                   "🎧", "推荐 BBC 6 Minute English / TED Talks，训练听力"),
+    _make_activity("复习笔记/整理错题", 30, "learning",
+                   "📒", "翻看之前的学习笔记，整理错题本，温故知新"),
+    _make_activity("写学习计划", 20, "creative",
+                   "📅", "规划下一阶段的学习目标和时间安排"),
+]
+
+OFFICE_WORKER_ACTIVITIES = [
+    _make_activity("听行业播客", 30, "audio",
+                   "🎧", "收听行业相关的播客节目，了解最新动态和趋势"),
+    _make_activity("冥想放松", 20, "rest",
+                   "🧘", "戴上耳机做冥想练习，缓解工作压力，推荐潮汐/小睡眠 App"),
+    _make_activity("读电子书", 45, "learning",
+                   "📖", "阅读一本一直想看但没时间的书，Kindle 或微信读书"),
+    _make_activity("处理离线邮件/文档", 30, "creative",
+                   "📧", "提前下载好邮件和文档，离线处理积压的工作"),
+    _make_activity("职业规划思考", 20, "creative",
+                   "💭", "静下心思考职业发展方向，写下未来半年的目标和计划"),
+    _make_activity("学习办公技能", 40, "learning",
+                   "⌨️", "学习 Excel/PPT/Notion 等效率工具的进阶用法"),
+]
+
+TOURIST_ACTIVITIES = [
+    _make_activity("研究目的地攻略", 30, "learning",
+                   "🗺️", "查看目的地的旅游攻略、必玩景点和美食推荐"),
+    _make_activity("整理旅行照片", 30, "creative",
+                   "📸", "整理之前拍的照片，做好分类和标记，删除废片"),
+    _make_activity("写游记/日记", 30, "creative",
+                   "✍️", "记录旅途中的见闻和感受，保存美好回忆"),
+    _make_activity("了解当地历史文化", 30, "learning",
+                   "🏛️", "阅读目的地的历史背景和文化风俗介绍"),
+    _make_activity("规划行程细节", 20, "creative",
+                   "📋", "细化到达后的交通、住宿、景点路线等细节安排"),
+    _make_activity("学习当地方言/常用语", 20, "learning",
+                   "🗣️", "学几句当地特色用语，让旅行更有趣"),
+]
+
+FREELANCER_ACTIVITIES = [
+    _make_activity("创意写作/头脑风暴", 45, "creative",
+                   "✍️", "利用旅途的独处时光，自由写作或进行创意头脑风暴"),
+    _make_activity("项目规划", 30, "creative",
+                   "📐", "梳理项目需求、设计架构、制定排期计划"),
+    _make_activity("在线技能学习", 45, "learning",
+                   "💻", "在 Udemy/Coursera/B站 学习新的专业技能"),
+    _make_activity("轻度远程办公", 30, "creative",
+                   "💼", "处理一些不需要网络的轻量工作任务"),
+    _make_activity("灵感记录/素材收集", 20, "creative",
+                   "💡", "随手记录灵感、收集创意素材、整理收藏夹"),
+    _make_activity("个人品牌维护", 30, "creative",
+                   "📱", "撰写社交平台内容、更新作品集、维护个人主页"),
+]
+
+SENIOR_ACTIVITIES = [
+    _make_activity("听戏曲/评书", 30, "audio",
+                   "🎭", "听听喜欢的戏曲或评书，回味经典"),
+    _make_activity("养生手指操/按摩穴位", 15, "health",
+                   "🤲", "做简单的手指操，按摩合谷穴、太阳穴等保健穴位"),
+    _make_activity("看窗外风景发呆", 20, "rest",
+                   "🪟", "放空思绪，享受旅途中的宁静时光"),
+    _make_activity("与邻座聊天社交", 30, "social",
+                   "💬", "和邻座乘客聊聊家常，结交旅途中的新朋友"),
+    _make_activity("轻度阅读（大字版）", 30, "learning",
+                   "📖", "阅读报纸、杂志或大字版书籍，放松身心"),
+    _make_activity("做简单舒展运动", 10, "health",
+                   "🧘", "在座位上做脚踝转动、手臂伸展等温和运动"),
+]
+
+
+# ============================================================
+# 身份预设定义
+# ============================================================
+
+IDENTITY_PROFILES = [
+    IdentityProfile(
+        id="student",
+        name="学生",
+        icon="🎓",
+        description="适合在校学生，充分利用旅途时间学习和充电",
+        activity_pool=STUDENT_ACTIVITIES,
+    ),
+    IdentityProfile(
+        id="office_worker",
+        name="上班族",
+        icon="💼",
+        description="适合职场人士，兼顾放松与轻度学习充电",
+        activity_pool=OFFICE_WORKER_ACTIVITIES,
+    ),
+    IdentityProfile(
+        id="tourist",
+        name="游客",
+        icon="✈️",
+        description="适合出行游客，规划攻略、记录旅途美好",
+        activity_pool=TOURIST_ACTIVITIES,
+    ),
+    IdentityProfile(
+        id="freelancer",
+        name="自由职业",
+        icon="💻",
+        description="适合自由职业者和数字游民，创作与工作并存",
+        activity_pool=FREELANCER_ACTIVITIES,
+    ),
+    IdentityProfile(
+        id="senior",
+        name="退休/银发族",
+        icon="🌿",
+        description="适合退休人士，休闲放松、养生保健、轻松社交",
+        activity_pool=SENIOR_ACTIVITIES,
+    ),
+]
+
+
+# ============================================================
+# 规划引擎
+# ============================================================
+
+class JourneyPlanner:
+    """旅途规划引擎"""
+
+    # 强制健康活动的间隔（分钟）
+    HEALTH_BREAK_INTERVAL = 100
+    # 长途阈值
+    LONG_TRIP_THRESHOLD = 180     # >3h 视为长途
+    MEDIUM_TRIP_THRESHOLD = 60    # >1h 视为中短途
+
+    @classmethod
+    def get_profiles(cls) -> list[IdentityProfile]:
+        """获取所有身份预设"""
+        return IDENTITY_PROFILES
+
+    @classmethod
+    def get_profile_by_id(cls, profile_id: str) -> Optional[IdentityProfile]:
+        """根据 ID 获取身份预设"""
+        for p in IDENTITY_PROFILES:
+            if p.id == profile_id:
+                return p
+        return None
+
+    @classmethod
+    def generate(cls, total_minutes: int, profile: IdentityProfile) -> JourneyPlan:
+        """
+        根据乘车总时长和用户身份生成旅途规划
+
+        Args:
+            total_minutes: 乘车总时长（分钟）
+            profile: 用户身份预设
+
+        Returns:
+            JourneyPlan: 完整的旅途规划
+        """
+        activities = []
+
+        # 固定头部
+        activities.append(cls._clone(COMMON_ACTIVITIES["settle"]))
+
+        # 剩余可用时间
+        remaining = total_minutes - COMMON_ACTIVITIES["settle"].duration_minutes
+        remaining -= COMMON_ACTIVITIES["disembark"].duration_minutes
+
+        # 安排活动
+        if total_minutes >= cls.LONG_TRIP_THRESHOLD:
+            activities.extend(cls._plan_long_trip(remaining, profile))
+        elif total_minutes >= cls.MEDIUM_TRIP_THRESHOLD:
+            activities.extend(cls._plan_medium_trip(remaining, profile))
+        else:
+            activities.extend(cls._plan_short_trip(remaining, profile))
+
+        # 固定尾部
+        activities.append(cls._clone(COMMON_ACTIVITIES["disembark"]))
+
+        # 修正时间（实际安排可能超出或不足可用时间）
+        # 不做强制截断，保留完整规划供用户参考
+
+        # 全程提醒
+        reminders = cls._generate_reminders(total_minutes, profile)
+
+        return JourneyPlan(
+            total_duration_minutes=total_minutes,
+            activities=activities,
+            reminders=reminders,
+            profile_name=profile.name,
+            profile_icon=profile.icon,
+        )
+
+    @classmethod
+    def _plan_long_trip(cls, remaining: int, profile: IdentityProfile) -> list[Activity]:
+        """
+        长途旅行 (>3h)：电影 + 身份活动 + 充足休息
+
+        策略：
+        - 先安排一部电影 (120min)
+        - 电影后插入健康活动
+        - 循环填充身份活动 + 休息活动
+        - 每 ~100 分钟插入健康活动
+        """
+        activities = []
+        elapsed = 0
+        last_health_break = 0  # 上次健康活动结束时的 elapsed
+
+        # 电影（如果剩余时间足够）
+        if remaining >= 130:
+            activities.append(cls._clone(COMMON_ACTIVITIES["movie"]))
+            elapsed += COMMON_ACTIVITIES["movie"].duration_minutes
+            # 电影后起身活动
+            activities.append(cls._clone(COMMON_ACTIVITIES["stretch"]))
+            elapsed += COMMON_ACTIVITIES["stretch"].duration_minutes
+            last_health_break = elapsed
+
+        # 身份活动 + 休息轮换
+        pool = list(profile.activity_pool)
+        pool_index = 0
+
+        while elapsed < remaining:
+            available = remaining - elapsed
+
+            if available <= 0:
+                break
+
+            # 健康检查：距离上次起身超过阈值时插入健康活动
+            if elapsed - last_health_break >= cls.HEALTH_BREAK_INTERVAL:
+                if available >= COMMON_ACTIVITIES["stretch"].duration_minutes:
+                    activities.append(cls._clone(COMMON_ACTIVITIES["stretch"]))
+                    elapsed += COMMON_ACTIVITIES["stretch"].duration_minutes
+                    last_health_break = elapsed
+                    continue
+
+            # 选择下一个活动
+            if available >= 60:
+                act = cls._clone(pool[pool_index % len(pool)])
+                if act.duration_minutes > available:
+                    act.duration_minutes = available - 5
+                if act.duration_minutes <= 0:
+                    break
+                activities.append(act)
+                elapsed += act.duration_minutes
+                pool_index += 1
+            elif available >= 30:
+                activities.append(cls._clone(COMMON_ACTIVITIES["music"]))
+                elapsed += COMMON_ACTIVITIES["music"].duration_minutes
+            elif available >= 25:
+                activities.append(cls._clone(COMMON_ACTIVITIES["nap"]))
+                elapsed += COMMON_ACTIVITIES["nap"].duration_minutes
+            elif available >= 15:
+                meal = cls._clone(COMMON_ACTIVITIES["meal"])
+                meal.duration_minutes = available
+                activities.append(meal)
+                elapsed += available
+            elif available >= 10:
+                activities.append(cls._clone(COMMON_ACTIVITIES["scenery"]))
+                elapsed += COMMON_ACTIVITIES["scenery"].duration_minutes
+            else:
+                break
+
+        return activities
+
+    @classmethod
+    def _plan_medium_trip(cls, remaining: int, profile: IdentityProfile) -> list[Activity]:
+        """
+        中短途旅行 (1-3h)：轻量活动，1 次起身活动
+        """
+        activities = []
+        elapsed = 0
+
+        pool = list(profile.activity_pool)
+        pool_index = 0
+
+        # 中间插入一次起身活动
+        midpoint = remaining // 2
+
+        while elapsed < remaining:
+            available = remaining - elapsed
+            if available <= 0:
+                break
+
+            # 在中点附近插入健康活动
+            if elapsed >= midpoint - 10 and elapsed <= midpoint + 10:
+                stretch = COMMON_ACTIVITIES["stretch"]
+                if available >= stretch.duration_minutes:
+                    activities.append(cls._clone(stretch))
+                    elapsed += stretch.duration_minutes
+                    continue
+
+            # 选活动
+            if available >= 45:
+                act = cls._clone(pool[pool_index % len(pool)])
+                if act.duration_minutes > available:
+                    act.duration_minutes = available
+                activities.append(act)
+                elapsed += act.duration_minutes
+                pool_index += 1
+            elif available >= 30:
+                activities.append(cls._clone(COMMON_ACTIVITIES["music"]))
+                elapsed += COMMON_ACTIVITIES["music"].duration_minutes
+            elif available >= 20:
+                activities.append(cls._clone(COMMON_ACTIVITIES["nap"]))
+                elapsed += COMMON_ACTIVITIES["nap"].duration_minutes
+            elif available >= 10:
+                activities.append(cls._clone(COMMON_ACTIVITIES["scenery"]))
+                elapsed += COMMON_ACTIVITIES["scenery"].duration_minutes
+            else:
+                break
+
+        return activities
+
+    @classmethod
+    def _plan_short_trip(cls, remaining: int, profile: IdentityProfile) -> list[Activity]:
+        """
+        短途旅行 (<1h)：安顿 + 听音乐 + 下车准备
+        """
+        activities = []
+        available = remaining
+
+        if available >= 30:
+            activities.append(cls._clone(COMMON_ACTIVITIES["music"]))
+            available -= 30
+
+        if available >= 10:
+            activities.append(cls._clone(COMMON_ACTIVITIES["scenery"]))
+            available -= 10
+
+        if available >= 15:
+            # 从身份池选一个短的
+            for act in profile.activity_pool:
+                if act.duration_minutes <= available:
+                    cloned = cls._clone(act)
+                    cloned.duration_minutes = available
+                    activities.append(cloned)
+                    break
+
+        return activities
+
+    @classmethod
+    def _generate_reminders(cls, total_minutes: int, profile: IdentityProfile) -> list[str]:
+        """生成全程提醒列表"""
+        reminders = [
+            "💧 每隔 1-2 小时起身活动，避免久坐对腰椎和颈椎的伤害",
+            "🥤 随身携带水杯，少量多次饮水，保持身体水分",
+            "👜 注意保管随身物品，特别是下车前检查手机/钱包/证件",
+            "🔋 合理使用电子设备，带好充电宝以防电量不足",
+            "🕶️ 长途建议带上眼罩和 U 型枕，提升休息质量",
+        ]
+
+        # 身份特定提醒
+        if profile.id == "student":
+            reminders.append("📚 提前下载好学习资料（视频/文档），车上网络可能不稳定")
+        elif profile.id == "office_worker":
+            reminders.append("📧 需要离线处理工作时，提前下载邮件和文档到本地")
+        elif profile.id == "tourist":
+            reminders.append("📸 确认目的地天气和交通信息，提前截图保存")
+        elif profile.id == "freelancer":
+            reminders.append("💡 随身带个小笔记本或手机备忘录，灵感来了随时记录")
+        elif profile.id == "senior":
+            reminders.append("💊 记得按时服药，带上常用药品和保温杯")
+
+        if total_minutes >= 180:
+            reminders.append("🍱 长途旅行建议自备一些零食和餐食，车上选择可能有限")
+            reminders.append("🧣 车上空调可能较冷，建议带一件薄外套或披肩")
+
+        if total_minutes >= 360:
+            reminders.append("🦶 长时间坐着易导致下肢水肿，多活动脚踝和腿部")
+
+        return reminders
+
+    @staticmethod
+    def _clone(activity: Activity) -> Activity:
+        """深拷贝一个 Activity"""
+        return Activity(
+            name=activity.name,
+            duration_minutes=activity.duration_minutes,
+            category=activity.category,
+            icon=activity.icon,
+            description=activity.description,
+            color=activity.color,
+        )
+
+
+# ============================================================
+# 导出功能
+# ============================================================
+
+def format_minutes(minutes: int) -> str:
+    """格式化分钟为可读时间"""
+    h = minutes // 60
+    m = minutes % 60
+    if h > 0 and m > 0:
+        return f"{h}小时{m}分钟"
+    elif h > 0:
+        return f"{h}小时"
+    else:
+        return f"{m}分钟"
+
+
+def plan_to_text(plan: JourneyPlan) -> str:
+    """
+    将旅途规划格式化为可读文本（Markdown 风格）
+
+    Args:
+        plan: 旅途规划
+
+    Returns:
+        str: 格式化的文本
+    """
+    lines = []
+    lines.append("=" * 50)
+    lines.append(f"🚄 旅途规划 — {plan.profile_icon} {plan.profile_name}")
+    lines.append(f"🕐 乘车总时长: {format_minutes(plan.total_duration_minutes)}")
+    lines.append("=" * 50)
+    lines.append("")
+
+    # 时间轴
+    current_time = 0
+    for act in plan.activities:
+        start = current_time
+        end = current_time + act.duration_minutes
+        start_str = f"{start // 60:02d}:{start % 60:02d}"
+        end_str = f"{end // 60:02d}:{end % 60:02d}"
+
+        lines.append(f"│ {start_str} - {end_str} │ {act.icon} {act.name} ({act.duration_minutes}分钟)")
+        lines.append(f"│ {' ' * 14} │    {act.description}")
+        lines.append(f"│ {' ' * 14} │")
+        current_time = end
+
+    lines.append("")
+    lines.append("-" * 50)
+    lines.append("💡 全程提醒:")
+    for i, reminder in enumerate(plan.reminders, 1):
+        lines.append(f"  {i}. {reminder}")
+    lines.append("-" * 50)
+    lines.append("")
+    lines.append("✨ 祝旅途愉快！一路顺风 ~")
+
+    # 用 \n 连接，但 tkinter clipboard 需要纯字符串
+    return "\n".join(lines)
+
+
+def plan_to_json(plan: JourneyPlan) -> str:
+    """
+    将旅途规划导出为 JSON 字符串
+
+    Args:
+        plan: 旅途规划
+
+    Returns:
+        str: JSON 字符串
+    """
+    current_time = 0
+    activities_json = []
+    for act in plan.activities:
+        start = current_time
+        end = current_time + act.duration_minutes
+        activities_json.append({
+            "name": act.name,
+            "start_minute": start,
+            "end_minute": end,
+            "duration_minutes": act.duration_minutes,
+            "category": act.category,
+            "category_name": CATEGORY_NAMES.get(act.category, act.category),
+            "icon": act.icon,
+            "description": act.description,
+        })
+        current_time = end
+
+    data = {
+        "title": f"🚄 旅途规划 — {plan.profile_icon} {plan.profile_name}",
+        "total_duration_minutes": plan.total_duration_minutes,
+        "total_duration_str": format_minutes(plan.total_duration_minutes),
+        "profile": {
+            "name": plan.profile_name,
+            "icon": plan.profile_icon,
+        },
+        "activities": activities_json,
+        "reminders": plan.reminders,
+    }
+
+    return json.dumps(data, ensure_ascii=False, indent=2)

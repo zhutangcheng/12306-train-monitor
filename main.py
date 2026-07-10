@@ -19,7 +19,7 @@ from gui import MainWindow
 def main():
     """应用程序主入口"""
     print("=" * 50)
-    print("  🚄 12306 火车票余票监测 v1.0")
+    print("  🚄 12306 火车出行助手 v1.2")
     print("=" * 50)
 
     # 1. 加载配置
