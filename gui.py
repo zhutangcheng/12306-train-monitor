@@ -18,9 +18,11 @@ from monitor import (
     create_monitor_task,
 )
 from journey_planner import (
-    JourneyPlanner, JourneyPlan,
+    Activity, JourneyPlanner, JourneyPlan,
     plan_to_text, plan_to_json, format_minutes,
     CATEGORY_COLORS, CATEGORY_NAMES,
+    load_movies_db, search_movies, get_movie_duration,
+    load_courses_db, search_courses, get_course_subjects,
 )
 
 # 系统托盘相关
@@ -1224,192 +1226,271 @@ class SettingsPanel(ttk.Frame):
 # ============================================================
 
 class JourneyPlannerPanel(ttk.Frame):
-    """旅途规划面板 — 根据乘车时长和身份生成个性化时间安排"""
+    """旅途规划面板 V2 — 交互式时间轴 + 卡片编辑 + 电影/课程搜索 + 完成重排"""
 
-    def __init__(self, parent, on_switch_to_query=None, **kwargs):
+    def __init__(self, parent, config: Config = None, on_switch_to_query=None, **kwargs):
         super().__init__(parent, **kwargs)
-        self._on_switch_to_query = on_switch_to_query  # 回调：切换到查询页
+        self._config = config
+        self._on_switch_to_query = on_switch_to_query
         self._current_plan: Optional[JourneyPlan] = None
         self._profiles = JourneyPlanner.get_profiles()
         self._profile_var = tk.StringVar(value=self._profiles[0].id)
+        self._orientation = tk.StringVar(value="vertical")   # vertical / horizontal
+        self._selected_activity_index: int = -1               # 当前选中的卡片索引
+        self._reminder_shown = False                          # 本次会话提醒是否已弹出
 
         self._create_widgets()
+
+    # ================================================================
+    # 界面构建
+    # ================================================================
 
     def _create_widgets(self):
         # ---- 顶部输入区 ----
         top_frame = ttk.Frame(self)
         top_frame.pack(fill=tk.X, padx=15, pady=(15, 5))
 
-        # 标题
+        # 标题行
         title_row = ttk.Frame(top_frame)
-        title_row.pack(fill=tk.X, pady=(0, 10))
-        ttk.Label(
-            title_row, text="🚄 旅途规划",
-            font=(FONT_FAMILY, FONT_SIZE_TITLE + 2, "bold"),
-        ).pack(side=tk.LEFT)
-        ttk.Label(
-            title_row, text="根据乘车时长和你的身份，生成个性化的旅途时间安排",
-            font=(FONT_FAMILY, FONT_SIZE_SMALL),
-            foreground="gray",
-        ).pack(side=tk.LEFT, padx=(15, 0))
+        title_row.pack(fill=tk.X, pady=(0, 8))
+        ttk.Label(title_row, text="🚄 旅途规划",
+                  font=(FONT_FAMILY, FONT_SIZE_TITLE + 2, "bold")).pack(side=tk.LEFT)
+        ttk.Label(title_row, text="根据乘车时长和你的身份，生成个性化的旅途时间安排",
+                  font=(FONT_FAMILY, FONT_SIZE_SMALL), foreground="gray").pack(
+                  side=tk.LEFT, padx=(15, 0))
 
         # 时长输入行
         duration_row = ttk.Frame(top_frame)
-        duration_row.pack(fill=tk.X, pady=(0, 8))
+        duration_row.pack(fill=tk.X, pady=(0, 6))
 
-        ttk.Label(duration_row, text="乘车时长:", font=(FONT_FAMILY, FONT_SIZE)).pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Label(duration_row, text="乘车时长:", font=(FONT_FAMILY, FONT_SIZE)).pack(
+            side=tk.LEFT, padx=(0, 8))
 
         self._hours_var = tk.IntVar(value=0)
         self._minutes_var = tk.IntVar(value=0)
 
-        hours_spin = ttk.Spinbox(
-            duration_row, from_=0, to=48, increment=1,
-            textvariable=self._hours_var, width=5,
-            font=(FONT_FAMILY, FONT_SIZE),
-        )
-        hours_spin.pack(side=tk.LEFT)
+        ttk.Spinbox(duration_row, from_=0, to=48, increment=1,
+                    textvariable=self._hours_var, width=5,
+                    font=(FONT_FAMILY, FONT_SIZE)).pack(side=tk.LEFT)
         ttk.Label(duration_row, text=" 小时  ", font=(FONT_FAMILY, FONT_SIZE)).pack(side=tk.LEFT)
 
-        minutes_spin = ttk.Spinbox(
-            duration_row, from_=0, to=59, increment=5,
-            textvariable=self._minutes_var, width=5,
-            font=(FONT_FAMILY, FONT_SIZE),
-        )
-        minutes_spin.pack(side=tk.LEFT)
+        ttk.Spinbox(duration_row, from_=0, to=59, increment=5,
+                    textvariable=self._minutes_var, width=5,
+                    font=(FONT_FAMILY, FONT_SIZE)).pack(side=tk.LEFT)
         ttk.Label(duration_row, text=" 分钟", font=(FONT_FAMILY, FONT_SIZE)).pack(side=tk.LEFT)
 
-        ttk.Button(
-            duration_row, text="从查询结果获取",
-            command=self._switch_to_query,
-        ).pack(side=tk.LEFT, padx=(15, 0))
+        ttk.Button(duration_row, text="从查询结果获取",
+                   command=self._switch_to_query).pack(side=tk.LEFT, padx=(15, 0))
 
         # 身份选择行
         identity_row = ttk.Frame(top_frame)
-        identity_row.pack(fill=tk.X, pady=(0, 8))
-
-        ttk.Label(identity_row, text="选择身份:", font=(FONT_FAMILY, FONT_SIZE)).pack(side=tk.LEFT, padx=(0, 8))
+        identity_row.pack(fill=tk.X, pady=(0, 6))
+        ttk.Label(identity_row, text="选择身份:", font=(FONT_FAMILY, FONT_SIZE)).pack(
+            side=tk.LEFT, padx=(0, 8))
 
         self._identity_frame = ttk.Frame(identity_row)
         self._identity_frame.pack(side=tk.LEFT, fill=tk.X, expand=True)
-
         for profile in self._profiles:
-            rb = ttk.Radiobutton(
-                self._identity_frame,
-                text=f"{profile.icon} {profile.name}",
-                variable=self._profile_var,
-                value=profile.id,
-            )
-            rb.pack(side=tk.LEFT, padx=(0, 10))
+            ttk.Radiobutton(self._identity_frame,
+                            text=f"{profile.icon} {profile.name}",
+                            variable=self._profile_var,
+                            value=profile.id).pack(side=tk.LEFT, padx=(0, 10))
 
         # 按钮行
         button_row = ttk.Frame(top_frame)
-        button_row.pack(fill=tk.X, pady=(0, 5))
+        button_row.pack(fill=tk.X, pady=(0, 3))
 
-        self._generate_btn = ttk.Button(
-            button_row, text="🎯 生成规划", command=self._generate_plan,
-        )
-        self._generate_btn.pack(side=tk.LEFT, padx=(0, 8))
+        self._generate_btn = ttk.Button(button_row, text="🎯 生成规划",
+                                        command=self._generate_plan)
+        self._generate_btn.pack(side=tk.LEFT, padx=(0, 6))
 
-        self._copy_btn = ttk.Button(
-            button_row, text="📋 复制文本", command=self._copy_to_clipboard,
-            state=tk.DISABLED,
-        )
-        self._copy_btn.pack(side=tk.LEFT, padx=(0, 8))
+        self._copy_btn = ttk.Button(button_row, text="📋 复制文本",
+                                    command=self._copy_to_clipboard, state=tk.DISABLED)
+        self._copy_btn.pack(side=tk.LEFT, padx=(0, 6))
 
-        self._export_btn = ttk.Button(
-            button_row, text="📦 导出 JSON", command=self._export_json,
-            state=tk.DISABLED,
-        )
-        self._export_btn.pack(side=tk.LEFT)
+        self._export_btn = ttk.Button(button_row, text="📦 导出 JSON",
+                                      command=self._export_json, state=tk.DISABLED)
+        self._export_btn.pack(side=tk.LEFT, padx=(0, 6))
+
+        self._orientation_btn = ttk.Button(button_row, text="📌 横向",
+                                           command=self._toggle_orientation,
+                                           state=tk.DISABLED)
+        self._orientation_btn.pack(side=tk.LEFT, padx=(0, 6))
+
+        self._reminder_btn = ttk.Button(button_row, text="💡 全程提醒",
+                                        command=self._show_reminder_dialog,
+                                        state=tk.DISABLED)
+        self._reminder_btn.pack(side=tk.LEFT)
 
         # 分隔线
-        ttk.Separator(self, orient=tk.HORIZONTAL).pack(fill=tk.X, padx=15, pady=(5, 0))
+        ttk.Separator(self, orient=tk.HORIZONTAL).pack(fill=tk.X, padx=15, pady=(3, 0))
 
-        # ---- 规划结果展示区 ----
-        display_frame = ttk.Frame(self)
-        display_frame.pack(fill=tk.BOTH, expand=True, padx=15, pady=(5, 0))
+        # ---- 时间轴 + 编辑面板区域 ----
+        main_display = ttk.Frame(self)
+        main_display.pack(fill=tk.BOTH, expand=True, padx=15, pady=(5, 0))
 
-        # 左侧：Canvas 时间轴
-        canvas_container = ttk.LabelFrame(display_frame, text="⏱ 时间轴", padding=3)
-        canvas_container.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        # Canvas 时间轴（全宽）
+        self._canvas_frame = ttk.LabelFrame(main_display, text="⏱ 时间轴", padding=3)
+        self._canvas_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
-        self._canvas = tk.Canvas(
-            canvas_container,
-            bg="white",
-            highlightthickness=0,
-            width=420,
-        )
-        self._canvas_scrollbar = ttk.Scrollbar(
-            canvas_container, orient=tk.VERTICAL, command=self._canvas.yview,
-        )
-        self._canvas.configure(yscrollcommand=self._canvas_scrollbar.set)
+        self._canvas = tk.Canvas(self._canvas_frame, bg="white", highlightthickness=0)
+        self._canvas_v_scrollbar = ttk.Scrollbar(self._canvas_frame, orient=tk.VERTICAL,
+                                                  command=self._canvas.yview)
+        self._canvas_h_scrollbar = ttk.Scrollbar(self._canvas_frame, orient=tk.HORIZONTAL,
+                                                  command=self._canvas.xview)
+        self._canvas.configure(yscrollcommand=self._canvas_v_scrollbar.set,
+                               xscrollcommand=self._canvas_h_scrollbar.set)
 
-        self._canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        self._canvas_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        self._canvas.grid(row=0, column=0, sticky="nsew")
+        self._canvas_v_scrollbar.grid(row=0, column=1, sticky="ns")
+        self._canvas_h_scrollbar.grid(row=1, column=0, sticky="ew")
+        self._canvas_frame.rowconfigure(0, weight=1)
+        self._canvas_frame.columnconfigure(0, weight=1)
 
-        # 右侧：详情 + 提醒
-        right_frame = ttk.Frame(display_frame)
-        right_frame.pack(side=tk.RIGHT, fill=tk.BOTH, expand=False, padx=(8, 0))
+        # 编辑面板（初始隐藏，点击卡片后出现）
+        self._edit_panel = ttk.LabelFrame(main_display, text="✏️ 编辑活动", padding=8)
+        self._edit_panel_visible = False
+        self._build_edit_panel()
 
-        # 活动详情
-        detail_frame = ttk.LabelFrame(right_frame, text="📝 活动详情", padding=5)
-        detail_frame.pack(fill=tk.BOTH, expand=True)
+        # Canvas 点击事件
+        self._canvas.bind("<Button-1>", self._on_canvas_click)
+        self._canvas.bind("<MouseWheel>", self._on_canvas_scroll)
 
-        self._detail_text = scrolledtext.ScrolledText(
-            detail_frame,
-            width=38,
-            height=14,
-            font=(FONT_FAMILY, FONT_SIZE_SMALL),
-            wrap=tk.WORD,
-            state=tk.DISABLED,
-        )
-        self._detail_text.pack(fill=tk.BOTH, expand=True)
+        # ---- 底部状态栏 ----
+        status_frame = ttk.Frame(self)
+        status_frame.pack(fill=tk.X, padx=15, pady=(3, 8))
+        self._status_text = ttk.Label(status_frame, text="",
+                                       font=(FONT_FAMILY, FONT_SIZE_SMALL),
+                                       foreground="#666666")
+        self._status_text.pack(side=tk.LEFT)
 
-        # 全程提醒
-        reminder_frame = ttk.LabelFrame(right_frame, text="💡 全程提醒", padding=5)
-        reminder_frame.pack(fill=tk.BOTH, expand=True, pady=(8, 0))
-
-        self._reminder_text = scrolledtext.ScrolledText(
-            reminder_frame,
-            width=38,
-            height=6,
-            font=(FONT_FAMILY, FONT_SIZE_SMALL),
-            wrap=tk.WORD,
-            state=tk.DISABLED,
-        )
-        self._reminder_text.pack(fill=tk.BOTH, expand=True)
-
-        # 空状态提示
+        # 空状态
         self._show_empty_state()
+
+    def _build_edit_panel(self):
+        """构建右侧编辑面板的内容（初始隐藏）"""
+        # 面板内部用 scrollable frame 容纳所有控件
+        self._edit_inner = ttk.Frame(self._edit_panel)
+        self._edit_inner.pack(fill=tk.BOTH, expand=True)
+
+        # 活动标题
+        self._edit_title = ttk.Label(self._edit_inner, text="",
+                                      font=(FONT_FAMILY, FONT_SIZE, "bold"))
+        self._edit_title.pack(anchor=tk.W, pady=(0, 8))
+
+        # ---- 电影搜索区 ----
+        self._movie_frame = ttk.Frame(self._edit_inner)
+        ttk.Label(self._movie_frame, text="🎬 电影名:",
+                  font=(FONT_FAMILY, FONT_SIZE_SMALL)).pack(anchor=tk.W)
+        movie_search_row = ttk.Frame(self._movie_frame)
+        movie_search_row.pack(fill=tk.X, pady=(2, 0))
+        self._movie_search_var = tk.StringVar()
+        self._movie_search_entry = ttk.Entry(movie_search_row,
+                                              textvariable=self._movie_search_var,
+                                              font=(FONT_FAMILY, FONT_SIZE_SMALL))
+        self._movie_search_entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self._movie_search_entry.bind("<KeyRelease>", self._on_movie_search_key)
+        ttk.Button(movie_search_row, text="搜索", width=5,
+                   command=self._search_movie).pack(side=tk.LEFT, padx=(4, 0))
+
+        self._movie_results = tk.Listbox(self._movie_frame, height=5,
+                                          font=(FONT_FAMILY, 8),
+                                          selectmode=tk.SINGLE, activestyle="none")
+        self._movie_results.pack(fill=tk.X, pady=(2, 0))
+        self._movie_results.bind("<ButtonRelease-1>", self._on_movie_select)
+
+        # ---- 课程搜索区 ----
+        self._course_frame = ttk.Frame(self._edit_inner)
+        ttk.Label(self._course_frame, text="📚 搜索课程/学科:",
+                  font=(FONT_FAMILY, FONT_SIZE_SMALL)).pack(anchor=tk.W)
+        course_search_row = ttk.Frame(self._course_frame)
+        course_search_row.pack(fill=tk.X, pady=(2, 0))
+        self._course_search_var = tk.StringVar()
+        self._course_search_entry = ttk.Entry(course_search_row,
+                                               textvariable=self._course_search_var,
+                                               font=(FONT_FAMILY, FONT_SIZE_SMALL))
+        self._course_search_entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self._course_search_entry.bind("<KeyRelease>", self._on_course_search_key)
+        ttk.Button(course_search_row, text="搜索", width=5,
+                   command=self._search_course).pack(side=tk.LEFT, padx=(4, 0))
+
+        self._course_results = tk.Listbox(self._course_frame, height=5,
+                                           font=(FONT_FAMILY, 8),
+                                           selectmode=tk.SINGLE, activestyle="none")
+        self._course_results.pack(fill=tk.X, pady=(2, 0))
+        self._course_results.bind("<ButtonRelease-1>", self._on_course_select)
+
+        # ---- 时长编辑（通用） ----
+        self._duration_frame = ttk.Frame(self._edit_inner)
+        ttk.Label(self._duration_frame, text="⏱ 时长 (分钟):",
+                  font=(FONT_FAMILY, FONT_SIZE_SMALL)).pack(side=tk.LEFT)
+        self._edit_duration_var = tk.IntVar(value=0)
+        ttk.Spinbox(self._duration_frame, from_=1, to=600, increment=5,
+                    textvariable=self._edit_duration_var, width=6,
+                    font=(FONT_FAMILY, FONT_SIZE_SMALL)).pack(side=tk.LEFT, padx=(5, 0))
+        ttk.Button(self._duration_frame, text="更新",
+                   command=self._update_activity_duration).pack(side=tk.LEFT, padx=(5, 0))
+
+        # ---- 缓冲时间 ----
+        self._buffer_frame = ttk.Frame(self._edit_inner)
+        self._buffer_label = ttk.Label(self._buffer_frame, text="🕐 缓冲: ±5分钟",
+                                        font=(FONT_FAMILY, FONT_SIZE_SMALL),
+                                        foreground="#999999")
+
+        # ---- 完成标记 ----
+        self._completed_frame = ttk.Frame(self._edit_inner)
+        self._completed_var = tk.BooleanVar(value=False)
+        self._completed_cb = ttk.Checkbutton(self._completed_frame, text="☑ 已完成",
+                                              variable=self._completed_var,
+                                              command=self._on_completed_toggle)
+        self._completed_cb.pack(anchor=tk.W)
+
+        # 实际用时（勾选完成后显示）
+        self._actual_frame = ttk.Frame(self._edit_inner)
+        ttk.Label(self._actual_frame, text="实际用时 (分钟):",
+                  font=(FONT_FAMILY, FONT_SIZE_SMALL)).pack(side=tk.LEFT)
+        self._actual_duration_var = tk.IntVar(value=0)
+        ttk.Spinbox(self._actual_frame, from_=1, to=600, increment=5,
+                    textvariable=self._actual_duration_var, width=6,
+                    font=(FONT_FAMILY, FONT_SIZE_SMALL)).pack(side=tk.LEFT, padx=(5, 0))
+
+        # ---- 重排按钮 ----
+        self._reschedule_frame = ttk.Frame(self._edit_inner)
+        self._reschedule_btn = ttk.Button(self._reschedule_frame, text="🔄 从当前位置重排后续",
+                                           command=self._do_reschedule)
+        self._reschedule_btn.pack(fill=tk.X)
+        self._reschedule_warning = ttk.Label(self._reschedule_frame, text="",
+                                              font=(FONT_FAMILY, FONT_SIZE_SMALL),
+                                              foreground="#e65100")
+
+        # ---- 关闭按钮 ----
+        self._close_edit_btn = ttk.Button(self._edit_inner, text="✕ 关闭编辑面板",
+                                           command=self._hide_edit_panel)
+        self._close_edit_btn.pack(pady=(10, 0))
+
+    # ================================================================
+    # 编辑面板切换
+    # ================================================================
 
     def _show_empty_state(self):
         """显示空状态提示"""
         self._canvas.delete("all")
-        self._canvas.configure(scrollregion=(0, 0, 420, 200))
-        self._canvas.create_text(
-            210, 80,
-            text="👆 输入乘车时长，选择你的身份",
-            font=(FONT_FAMILY, FONT_SIZE),
-            fill="#999999",
-            anchor=tk.CENTER,
-        )
-        self._canvas.create_text(
-            210, 110,
-            text="点击「生成规划」查看个性化旅途安排",
-            font=(FONT_FAMILY, FONT_SIZE_SMALL),
-            fill="#bbbbbb",
-            anchor=tk.CENTER,
-        )
+        cw = self._canvas.winfo_width() or 600
+        ch = self._canvas.winfo_height() or 300
+        self._canvas.configure(scrollregion=(0, 0, cw, ch))
+        self._canvas.create_text(cw // 2, ch // 2 - 20,
+                                 text="👆 输入乘车时长，选择你的身份",
+                                 font=(FONT_FAMILY, FONT_SIZE), fill="#999999",
+                                 anchor=tk.CENTER, tags=("empty",))
+        self._canvas.create_text(cw // 2, ch // 2 + 20,
+                                 text="点击「生成规划」查看个性化旅途安排",
+                                 font=(FONT_FAMILY, FONT_SIZE_SMALL), fill="#bbbbbb",
+                                 anchor=tk.CENTER, tags=("empty",))
+        self._status_text.config(text="")
 
-        self._detail_text.configure(state=tk.NORMAL)
-        self._detail_text.delete(1.0, tk.END)
-        self._detail_text.insert(tk.END, "选择身份后生成规划，活动详情将显示在这里。")
-        self._detail_text.configure(state=tk.DISABLED)
-
-        self._reminder_text.configure(state=tk.NORMAL)
-        self._reminder_text.delete(1.0, tk.END)
-        self._reminder_text.insert(tk.END, "全程提醒将在生成规划后显示。")
-        self._reminder_text.configure(state=tk.DISABLED)
+    # ================================================================
+    # 生成规划
+    # ================================================================
 
     def _generate_plan(self):
         """生成规划"""
@@ -1420,8 +1501,7 @@ class JourneyPlannerPanel(ttk.Frame):
         if total <= 0:
             messagebox.showwarning("提示", "请输入乘车时长")
             return
-
-        if total > 2880:  # 48 小时上限
+        if total > 2880:
             messagebox.showwarning("提示", "乘车时长不能超过 48 小时")
             return
 
@@ -1432,38 +1512,132 @@ class JourneyPlannerPanel(ttk.Frame):
             return
 
         self._current_plan = JourneyPlanner.generate(total, profile)
+        self._selected_activity_index = -1
+        self._hide_edit_panel()
         self._draw_timeline()
-        self._update_details()
-        self._update_reminders()
 
-        # 启用导出按钮
+        # 启用按钮
         self._copy_btn.config(state=tk.NORMAL)
         self._export_btn.config(state=tk.NORMAL)
+        self._orientation_btn.config(state=tk.NORMAL)
+        self._reminder_btn.config(state=tk.NORMAL)
 
-    def _draw_timeline(self):
-        """在 Canvas 上绘制彩色时间轴"""
+        # 首次弹出提醒
+        self._maybe_show_reminder()
+
+    # ================================================================
+    # 提醒弹窗
+    # ================================================================
+
+    def _maybe_show_reminder(self):
+        """根据配置决定是否自动弹出提醒"""
+        if self._config and self._config.journey_reminder_dont_show:
+            return
+        if self._reminder_shown:
+            return
+        self._reminder_shown = True
+        self._show_reminder_dialog()
+
+    def _show_reminder_dialog(self):
+        """弹出全程提醒对话框"""
         plan = self._current_plan
         if plan is None:
+            messagebox.showinfo("💡 全程提醒", "请先生成规划")
+            return
+
+        dialog = tk.Toplevel(self)
+        dialog.title("💡 全程提醒")
+        dialog.geometry("520x420")
+        dialog.transient(self.winfo_toplevel())
+        dialog.resizable(False, False)
+
+        # 标题
+        ttk.Label(dialog, text=f"💡 {plan.profile_icon} {plan.profile_name} · 全程提醒",
+                  font=(FONT_FAMILY, FONT_SIZE_TITLE, "bold")).pack(pady=(15, 10))
+
+        # 提醒列表
+        text_frame = ttk.Frame(dialog)
+        text_frame.pack(fill=tk.BOTH, expand=True, padx=20, pady=(0, 10))
+
+        reminder_text = scrolledtext.ScrolledText(text_frame, font=(FONT_FAMILY, FONT_SIZE),
+                                                   wrap=tk.WORD, height=10)
+        reminder_text.pack(fill=tk.BOTH, expand=True)
+        for i, r in enumerate(plan.reminders, 1):
+            reminder_text.insert(tk.END, f"{i}. {r}\n")
+        reminder_text.configure(state=tk.DISABLED)
+
+        # 不再弹出复选框
+        bottom_frame = ttk.Frame(dialog)
+        bottom_frame.pack(fill=tk.X, padx=20, pady=(0, 10))
+
+        self._dont_show_var = tk.BooleanVar(
+            value=self._config.journey_reminder_dont_show if self._config else False)
+        ttk.Checkbutton(bottom_frame, text="不再自动弹出（可随时点击「💡 全程提醒」按钮查看）",
+                        variable=self._dont_show_var).pack(side=tk.LEFT)
+
+        ttk.Button(bottom_frame, text="关闭",
+                   command=lambda: self._close_reminder_dialog(dialog)).pack(side=tk.RIGHT)
+
+    def _close_reminder_dialog(self, dialog):
+        """关闭提醒对话框并保存设置"""
+        if self._config and self._dont_show_var.get() != self._config.journey_reminder_dont_show:
+            self._config.journey_reminder_dont_show = self._dont_show_var.get()
+            self._config.save()
+        dialog.destroy()
+
+    # ================================================================
+    # 时间轴绘制
+    # ================================================================
+
+    def _toggle_orientation(self):
+        """切换横/竖向时间轴"""
+        if self._orientation.get() == "vertical":
+            self._orientation.set("horizontal")
+            self._orientation_btn.config(text="📌 竖向")
+        else:
+            self._orientation.set("vertical")
+            self._orientation_btn.config(text="📌 横向")
+        self._hide_edit_panel()
+        self._draw_timeline()
+
+    def _draw_timeline(self):
+        """绘制时间轴（支持竖向和横向甘特图）"""
+        plan = self._current_plan
+        if plan is None:
+            self._show_empty_state()
             return
 
         self._canvas.delete("all")
+        is_horizontal = self._orientation.get() == "horizontal"
 
-        # 布局参数
-        left_margin = 55
-        right_margin = 15
-        card_width = 340
+        if is_horizontal:
+            self._draw_horizontal_timeline(plan)
+        else:
+            self._draw_vertical_timeline(plan)
+
+        # 更新状态栏
+        total = plan.total_duration_minutes
+        completed = plan.completed_minutes()
+        remaining = total - plan.current_progress_minute()
+        self._status_text.config(
+            text=f"总时长: {format_minutes(total)}  |  已完成: {format_minutes(completed)}  |  剩余: {format_minutes(max(0, remaining))}"
+        )
+
+    def _draw_vertical_timeline(self, plan: JourneyPlan):
+        """竖向时间轴：卡片从上到下堆叠"""
+        cw = max(self._canvas.winfo_width(), 500)
+        left_margin = 60
         card_left = left_margin + 5
         bar_left = left_margin - 3
-        row_height = 60
-        row_gap = 4
-        y_start = 15
-        font = (FONT_FAMILY, FONT_SIZE_SMALL)
+        card_width = cw - left_margin - 50
+        row_height = 52
+        row_gap = 3
+        y_start = 10
         font_title = (FONT_FAMILY, FONT_SIZE_SMALL, "bold")
         font_time = (FONT_FAMILY, 8)
+        font_sub = (FONT_FAMILY, 8)
 
         current_time = 0
-        total_height = y_start
-
         for i, act in enumerate(plan.activities):
             start_min = current_time
             end_min = current_time + act.duration_minutes
@@ -1473,120 +1647,482 @@ class JourneyPlannerPanel(ttk.Frame):
             y_top = y_start + i * (row_height + row_gap)
             card_height = row_height
 
-            # 类别颜色条（左侧竖条）
+            # 已完成：降低透明度（颜色不变，用虚线边框标记）
+            outline_color = "#4caf50" if act.completed else "#e0e0e0"
+            outline_width = 2 if act.completed else 1
+
+            # 左侧颜色条
             self._canvas.create_rectangle(
                 bar_left, y_top + 2, bar_left + 4, y_top + card_height - 2,
-                fill=act.color, outline="", tags=("timeline",)
+                fill=act.color, outline="", tags=(f"card_{i}", "timeline")
             )
 
             # 卡片背景
             self._canvas.create_rectangle(
                 card_left, y_top, card_left + card_width, y_top + card_height,
-                fill=act.color, outline="#e0e0e0", tags=("timeline",)
+                fill=act.color, outline=outline_color, width=outline_width,
+                tags=(f"card_{i}", "timeline")
             )
 
-            # 时间标签（左侧）
+            # 时间标签
             self._canvas.create_text(
                 left_margin - 8, y_top + card_height // 2,
-                text=start_str,
-                font=font_time,
-                fill="#666666",
-                anchor=tk.E,
-                tags=("timeline",)
+                text=start_str, font=font_time, fill="#666666",
+                anchor=tk.E, tags=(f"card_{i}", "timeline")
             )
 
             # 活动名称
             title_text = f"{act.icon} {act.name}"
-            if len(title_text) > 30:
-                title_text = title_text[:28] + "…"
+            if len(title_text) > 35:
+                title_text = title_text[:33] + "…"
             self._canvas.create_text(
-                card_left + 12, y_top + 12,
-                text=title_text,
-                font=font_title,
-                fill="#333333",
-                anchor=tk.W,
-                tags=("timeline",)
+                card_left + 12, y_top + 10,
+                text=title_text, font=font_title, fill="#333333",
+                anchor=tk.W, tags=(f"card_{i}", "timeline")
             )
 
-            # 时间范围 + 类别
-            cat_name = CATEGORY_NAMES.get(act.category, act.category)
-            subtitle = f"{start_str} → {end_str}  |  {act.duration_minutes}分钟  |  {cat_name}"
+            # 时间范围 + 缓冲 + 完成标记
+            parts = [f"{start_str} → {end_str}", f"{act.duration_minutes}分钟"]
+            if act.buffer_minutes:
+                parts.append(f"±{act.buffer_minutes}min")
+            status = ""
+            if act.completed:
+                status = " ✅"
+                if act.actual_duration > 0:
+                    status += f" (实际{act.actual_duration}分钟)"
+            subtitle = "  |  ".join(parts) + status
             self._canvas.create_text(
-                card_left + 12, y_top + 32,
-                text=subtitle,
-                font=font_time,
-                fill="#777777",
-                anchor=tk.W,
-                tags=("timeline",)
+                card_left + 12, y_top + 28,
+                text=subtitle, font=font_sub, fill="#777777",
+                anchor=tk.W, tags=(f"card_{i}", "timeline")
             )
 
-            # 描述（可能被截断）
+            # 描述
             desc = act.description
-            if len(desc) > 40:
-                desc = desc[:38] + "…"
+            if len(desc) > 45:
+                desc = desc[:43] + "…"
             self._canvas.create_text(
-                card_left + 12, y_top + 47,
-                text=desc,
-                font=font_time,
-                fill="#999999",
-                anchor=tk.W,
-                tags=("timeline",)
+                card_left + 12, y_top + 42,
+                text=desc, font=font_time, fill="#999999",
+                anchor=tk.W, tags=(f"card_{i}", "timeline")
             )
 
             current_time = end_min
 
-        total_height = y_start + len(plan.activities) * (row_height + row_gap) + 10
-        self._canvas.configure(scrollregion=(0, 0, left_margin + card_width + right_margin, total_height))
+        total_height = y_start + len(plan.activities) * (row_height + row_gap) + 20
+        self._canvas.configure(scrollregion=(0, 0, cw, total_height))
+        self._canvas_v_scrollbar.grid()
+        self._canvas_h_scrollbar.grid_remove()
 
-        # 绑定鼠标滚轮
-        self._canvas.bind("<MouseWheel>", self._on_canvas_scroll)
-
-    def _on_canvas_scroll(self, event):
-        """Canvas 鼠标滚轮滚动"""
-        self._canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
-
-    def _update_details(self):
-        """更新活动详情面板"""
-        plan = self._current_plan
-        if plan is None:
+    def _draw_horizontal_timeline(self, plan: JourneyPlan):
+        """横向甘特图：时间从左到右流动，卡片宽度按比例缩放"""
+        total_dur = plan.total_duration_minutes
+        if total_dur <= 0:
             return
 
-        self._detail_text.configure(state=tk.NORMAL)
-        self._detail_text.delete(1.0, tk.END)
+        ch = max(self._canvas.winfo_height(), 300)
+        top_margin = 20
+        bar_top = top_margin
+        bar_height = 24
+        card_top = bar_top + bar_height + 12
+        card_height = 100
+        label_height = 20
+        right_pad = 40
+        min_card_width = 60
+
+        # 可用总宽度
+        available_width = max(total_dur * 4, self._canvas.winfo_width() or 800)
+        total_w = available_width + 60 + right_pad
+
+        # 时间刻度
+        self._canvas.create_rectangle(60, bar_top, 60 + available_width, bar_top + bar_height,
+                                       fill="#ECEFF1", outline="#cfd8dc", tags=("timeline",))
+        # 每小时刻度线
+        for h in range(0, total_dur + 1, 60):
+            x = 60 + (h / total_dur) * available_width
+            self._canvas.create_line(x, bar_top, x, bar_top + bar_height,
+                                     fill="#90a4ae", tags=("timeline",))
+            self._canvas.create_text(x, bar_top - 8,
+                                     text=f"{h // 60:02d}:{h % 60:02d}",
+                                     font=(FONT_FAMILY, 7), fill="#546e7a",
+                                     anchor=tk.S, tags=("timeline",))
 
         current_time = 0
-        for act in plan.activities:
-            start_str = f"{current_time // 60:02d}:{current_time % 60:02d}"
-            end_str = f"{(current_time + act.duration_minutes) // 60:02d}:{(current_time + act.duration_minutes) % 60:02d}"
+        for i, act in enumerate(plan.activities):
+            w = max((act.duration_minutes / total_dur) * available_width, min_card_width)
+            x = 60 + (current_time / total_dur) * available_width
+            y = card_top
 
-            self._detail_text.insert(tk.END, f"{act.icon} {act.name}\n")
-            self._detail_text.insert(tk.END, f"   ⏱ {start_str} → {end_str}  ({act.duration_minutes}分钟)\n")
-            self._detail_text.insert(tk.END, f"   📂 {CATEGORY_NAMES.get(act.category, act.category)}\n")
-            self._detail_text.insert(tk.END, f"   {act.description}\n\n")
+            outline_color = "#4caf50" if act.completed else "#bdbdbd"
+            outline_width = 2 if act.completed else 1
+
+            # 卡片
+            self._canvas.create_rectangle(
+                x, y, x + w, y + card_height,
+                fill=act.color, outline=outline_color, width=outline_width,
+                tags=(f"card_{i}", "timeline")
+            )
+
+            # 活动名
+            title = f"{act.icon} {act.name}"
+            if len(title) > 20:
+                title = title[:18] + "…"
+            self._canvas.create_text(
+                x + 6, y + 8,
+                text=title, font=(FONT_FAMILY, 8, "bold"), fill="#333333",
+                anchor=tk.W, tags=(f"card_{i}", "timeline")
+            )
+
+            # 时长
+            dur_text = f"{act.duration_minutes}分钟"
+            if act.buffer_minutes:
+                dur_text += f" ±{act.buffer_minutes}"
+            if act.completed:
+                dur_text += " ✅"
+            self._canvas.create_text(
+                x + 6, y + 26,
+                text=dur_text, font=(FONT_FAMILY, 7), fill="#777777",
+                anchor=tk.W, tags=(f"card_{i}", "timeline")
+            )
+
+            # 描述截断
+            desc = act.description
+            if len(desc) > 25:
+                desc = desc[:23] + "…"
+            self._canvas.create_text(
+                x + 6, y + 42,
+                text=desc, font=(FONT_FAMILY, 7), fill="#999999",
+                anchor=tk.W, tags=(f"card_{i}", "timeline")
+            )
+
+            # 开始时间标签
+            start_str = f"{current_time // 60:02d}:{current_time % 60:02d}"
+            self._canvas.create_text(
+                x + w // 2, y + card_height + 10,
+                text=start_str, font=(FONT_FAMILY, 7), fill="#888888",
+                anchor=tk.N, tags=(f"card_{i}", "timeline")
+            )
 
             current_time += act.duration_minutes
 
-        self._detail_text.configure(state=tk.DISABLED)
+        total_height = card_top + card_height + label_height + 20
+        self._canvas.configure(scrollregion=(0, 0, total_w, max(ch, total_height)))
+        self._canvas_v_scrollbar.grid_remove()
+        self._canvas_h_scrollbar.grid()
 
-    def _update_reminders(self):
-        """更新全程提醒面板"""
+    # ================================================================
+    # Canvas 交互
+    # ================================================================
+
+    def _on_canvas_click(self, event):
+        """点击 Canvas 上的卡片"""
         plan = self._current_plan
         if plan is None:
             return
 
-        self._reminder_text.configure(state=tk.NORMAL)
-        self._reminder_text.delete(1.0, tk.END)
+        # 找到被点击的卡片 tag
+        cx = self._canvas.canvasx(event.x)
+        cy = self._canvas.canvasy(event.y)
+        overlapping = self._canvas.find_overlapping(cx - 1, cy - 1, cx + 1, cy + 1)
 
-        for i, reminder in enumerate(plan.reminders, 1):
-            self._reminder_text.insert(tk.END, f"{i}. {reminder}\n")
+        for item_id in overlapping:
+            tags = self._canvas.gettags(item_id)
+            for tag in tags:
+                if tag.startswith("card_") and tag != "timeline":
+                    idx = int(tag.split("_")[1])
+                    self._select_activity(idx)
+                    return
 
-        self._reminder_text.configure(state=tk.DISABLED)
+    def _select_activity(self, index: int):
+        """选中活动卡片，显示编辑面板"""
+        plan = self._current_plan
+        if plan is None or index < 0 or index >= len(plan.activities):
+            return
+
+        self._selected_activity_index = index
+        act = plan.activities[index]
+        self._populate_edit_panel(act)
+        self._show_edit_panel()
+
+    def _on_canvas_scroll(self, event):
+        """Canvas 鼠标滚轮"""
+        if self._orientation.get() == "horizontal":
+            self._canvas.xview_scroll(int(-1 * (event.delta / 120)), "units")
+        else:
+            self._canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+    # ================================================================
+    # 编辑面板
+    # ================================================================
+
+    def _show_edit_panel(self):
+        """显示编辑面板"""
+        if not self._edit_panel_visible:
+            self._edit_panel.pack(side=tk.RIGHT, fill=tk.Y, padx=(8, 0), ipadx=5)
+            self._edit_panel_visible = True
+
+    def _hide_edit_panel(self):
+        """隐藏编辑面板"""
+        if self._edit_panel_visible:
+            self._edit_panel.pack_forget()
+            self._edit_panel_visible = False
+        self._selected_activity_index = -1
+
+    def _populate_edit_panel(self, act: Activity):
+        """根据活动类型填充编辑面板"""
+        self._edit_title.config(text=f"{act.icon} {act.name}")
+        self._edit_duration_var.set(act.duration_minutes)
+        self._completed_var.set(act.completed)
+        self._actual_duration_var.set(act.actual_duration if act.actual_duration > 0 else act.duration_minutes)
+
+        # 缓冲标签
+        self._buffer_label.config(text=f"🕐 缓冲: ±{act.buffer_minutes}分钟")
+        self._buffer_frame.pack_forget()
+        self._buffer_frame.pack(fill=tk.X, pady=(0, 8))
+
+        # 时长编辑（不可编辑的活动隐藏）
+        if act.editable:
+            self._duration_frame.pack_forget()
+            self._duration_frame.pack(fill=tk.X, pady=(0, 8))
+        else:
+            self._duration_frame.pack_forget()
+
+        # 电影搜索（仅 movie 类型显示）
+        if act.activity_type == "movie":
+            self._movie_frame.pack_forget()
+            self._movie_frame.pack(fill=tk.X, pady=(0, 8))
+            if act.movie_name:
+                self._movie_search_var.set(act.movie_name)
+            else:
+                self._movie_search_var.set("")
+            self._movie_results.delete(0, tk.END)
+        else:
+            self._movie_frame.pack_forget()
+
+        # 课程搜索（仅 course 类型显示）
+        if act.activity_type == "course":
+            self._course_frame.pack_forget()
+            self._course_frame.pack(fill=tk.X, pady=(0, 8))
+            self._course_search_var.set(act.course_subject or "")
+            self._course_results.delete(0, tk.END)
+        else:
+            self._course_frame.pack_forget()
+
+        # 完成标记
+        self._completed_frame.pack_forget()
+        self._completed_frame.pack(fill=tk.X, pady=(0, 8))
+
+        # 实际用时（仅完成时显示）
+        self._actual_frame.pack_forget()
+        if self._completed_var.get():
+            self._actual_frame.pack(fill=tk.X, pady=(0, 8))
+
+        # 重排按钮
+        self._reschedule_frame.pack_forget()
+        self._reschedule_frame.pack(fill=tk.X, pady=(0, 6))
+        self._reschedule_warning.config(text="")
+        self._update_reschedule_warning()
+
+        # 关闭按钮
+        self._close_edit_btn.pack_forget()
+        self._close_edit_btn.pack(pady=(6, 0))
+
+    def _on_completed_toggle(self):
+        """完成复选框切换"""
+        plan = self._current_plan
+        idx = self._selected_activity_index
+        if plan is None or idx < 0:
+            return
+
+        act = plan.activities[idx]
+        act.completed = self._completed_var.get()
+
+        # 显示/隐藏实际用时
+        if act.completed:
+            self._actual_frame.pack(fill=tk.X, pady=(0, 8))
+            if act.actual_duration <= 0:
+                self._actual_duration_var.set(act.duration_minutes)
+        else:
+            self._actual_frame.pack_forget()
+            act.actual_duration = 0
+
+        # 自动更新 actual_duration
+        if act.completed:
+            actual = self._actual_duration_var.get()
+            act.actual_duration = actual
+            self._update_reschedule_warning()
+
+        self._draw_timeline()
+
+    def _update_activity_duration(self):
+        """更新活动时长"""
+        plan = self._current_plan
+        idx = self._selected_activity_index
+        if plan is None or idx < 0:
+            return
+
+        new_dur = self._edit_duration_var.get()
+        if new_dur <= 0:
+            return
+
+        act = plan.activities[idx]
+        act.duration_minutes = new_dur
+        self._buffer_label.config(text=f"🕐 缓冲: ±{act.buffer_minutes}分钟")
+        self._draw_timeline()
+
+    def _update_reschedule_warning(self):
+        """检查并显示超时警告"""
+        plan = self._current_plan
+        idx = self._selected_activity_index
+        if plan is None or idx < 0:
+            return
+
+        act = plan.activities[idx]
+        if act.completed and act.actual_duration > 0:
+            is_exceeded, diff = JourneyPlanner.check_buffer_exceeded(act)
+            if is_exceeded:
+                self._reschedule_warning.config(
+                    text=f"⚠ 超出缓冲时间 {diff} 分钟，建议重排后续活动"
+                )
+            else:
+                self._reschedule_warning.config(text="")
+        else:
+            self._reschedule_warning.config(text="")
+
+    # ================================================================
+    # 电影搜索
+    # ================================================================
+
+    def _on_movie_search_key(self, event):
+        """电影搜索框按键（防抖）"""
+        self.after(200, self._search_movie)
+
+    def _search_movie(self):
+        """搜索电影"""
+        keyword = self._movie_search_var.get().strip()
+        results = search_movies(keyword, limit=10) if keyword else load_movies_db()[:10]
+        self._movie_results.delete(0, tk.END)
+        for m in results:
+            self._movie_results.insert(tk.END,
+                f"{m['name']} ({m.get('year','')}) — {m.get('duration','')}分钟 | {m.get('genre','')}")
+
+    def _on_movie_select(self, event):
+        """选择电影"""
+        sel = self._movie_results.curselection()
+        if not sel:
+            return
+        text = self._movie_results.get(sel[0])
+        # 解析: "电影名 (年份) — 时长分钟 | 类型"
+        import re
+        match = re.match(r"(.+?)\s*\((\d{4})\)\s*—\s*(\d+)\s*分钟", text)
+        if match:
+            name = match.group(1).strip()
+            duration = int(match.group(3))
+
+            plan = self._current_plan
+            idx = self._selected_activity_index
+            if plan and idx >= 0:
+                act = plan.activities[idx]
+                act.movie_name = name
+                act.name = f"看《{name}》🎬"
+                act.duration_minutes = duration + 5  # 电影时长 + 5分钟准备
+                act.description = f"观看{name}，片长约{duration}分钟，建议提前下载"
+                self._edit_duration_var.set(act.duration_minutes)
+                self._buffer_label.config(text=f"🕐 缓冲: ±{act.buffer_minutes}分钟")
+                self._edit_title.config(text=f"{act.icon} {act.name}")
+                self._draw_timeline()
+
+    # ================================================================
+    # 课程搜索
+    # ================================================================
+
+    def _on_course_search_key(self, event):
+        """课程搜索框按键（防抖）"""
+        self.after(200, self._search_course)
+
+    def _search_course(self):
+        """搜索课程"""
+        keyword = self._course_search_var.get().strip()
+        results = search_courses(keyword, limit=10) if keyword else []
+        self._course_results.delete(0, tk.END)
+        for c in results:
+            self._course_results.insert(tk.END,
+                f"[{c.get('platform','')}] {c['name']} — {c['teacher']} ({c.get('duration_per_lesson','')}分钟/节)")
+
+    def _on_course_select(self, event):
+        """选择课程"""
+        sel = self._course_results.curselection()
+        if not sel:
+            return
+        text = self._course_results.get(sel[0])
+        # 解析: "[平台] 课程名 — 老师 (时长分钟/节)"
+        import re
+        match = re.match(r"\[(.+?)\]\s+(.+?)\s+—\s+(.+?)\s+\((\d+)\s*分钟/节\)", text)
+        if match:
+            platform = match.group(1).strip()
+            name = match.group(2).strip()
+            teacher = match.group(3).strip()
+            lesson_dur = int(match.group(4))
+
+            plan = self._current_plan
+            idx = self._selected_activity_index
+            if plan and idx >= 0:
+                act = plan.activities[idx]
+                act.name = f"看网课：{name}"
+                act.course_subject = self._course_search_var.get()
+                act.course_platform = platform
+                act.course_teacher = teacher
+                # 用当前已有的时长，或者单节课时长的2倍
+                if act.duration_minutes < lesson_dur:
+                    act.duration_minutes = lesson_dur * 2
+                act.description = f"[{platform}] {teacher} — {name}，每节约{lesson_dur}分钟"
+                self._edit_duration_var.set(act.duration_minutes)
+                self._edit_title.config(text=f"{act.icon} {act.name}")
+                self._draw_timeline()
+
+    # ================================================================
+    # 重排
+    # ================================================================
+
+    def _do_reschedule(self):
+        """从当前位置重排后续活动"""
+        plan = self._current_plan
+        idx = self._selected_activity_index
+        if plan is None or idx < 0:
+            return
+
+        # 保存当前活动的实际用时
+        act = plan.activities[idx]
+        if act.completed and act.actual_duration <= 0:
+            act.actual_duration = self._actual_duration_var.get()
+
+        # 计算已用时间
+        elapsed = 0
+        for i in range(idx + 1):
+            a = plan.activities[i]
+            if a.completed:
+                elapsed += a.actual_duration if a.actual_duration > 0 else a.duration_minutes
+            else:
+                elapsed += a.duration_minutes
+
+        new_plan = JourneyPlanner.reschedule_from(plan, idx + 1, elapsed)
+        if new_plan:
+            self._current_plan = new_plan
+            self._selected_activity_index = -1
+            self._hide_edit_panel()
+            self._draw_timeline()
+            messagebox.showinfo("重排完成", "后续活动已根据当前时间重新安排 ✓")
+        else:
+            messagebox.showinfo("提示", "剩余时间不足以重排，或已是最后一个活动")
+
+    # ================================================================
+    # 导出
+    # ================================================================
 
     def _copy_to_clipboard(self):
         """复制规划文本到剪贴板"""
         if self._current_plan is None:
             return
-
         text = plan_to_text(self._current_plan)
         self.clipboard_clear()
         self.clipboard_append(text)
@@ -1596,9 +2132,7 @@ class JourneyPlannerPanel(ttk.Frame):
         """导出规划为 JSON 文件"""
         if self._current_plan is None:
             return
-
         from tkinter import filedialog
-
         default_name = f"旅途规划_{format_minutes(self._current_plan.total_duration_minutes)}.json"
         filepath = filedialog.asksaveasfilename(
             defaultextension=".json",
@@ -1608,7 +2142,6 @@ class JourneyPlannerPanel(ttk.Frame):
         )
         if not filepath:
             return
-
         try:
             json_str = plan_to_json(self._current_plan)
             with open(filepath, "w", encoding="utf-8") as f:
@@ -1616,6 +2149,10 @@ class JourneyPlannerPanel(ttk.Frame):
             messagebox.showinfo("成功", f"旅途规划已导出到:\n{filepath}")
         except Exception as e:
             messagebox.showerror("导出失败", f"导出JSON失败:\n{e}")
+
+    # ================================================================
+    # 外部接口
+    # ================================================================
 
     def set_duration(self, hours: int, minutes: int):
         """外部调用：设置时长"""
@@ -1726,6 +2263,17 @@ class MainWindow:
         )
         self._monitor_panel.pack(fill=tk.BOTH, expand=True)
 
+        # 旅途规划标签页
+        self._journey_tab = ttk.Frame(self._notebook)
+        self._notebook.add(self._journey_tab, text="  旅途规划  ")
+
+        self._journey_panel = JourneyPlannerPanel(
+            self._journey_tab,
+            config=self._config,
+            on_switch_to_query=lambda: self._notebook.select(self._query_tab),
+        )
+        self._journey_panel.pack(fill=tk.BOTH, expand=True)
+
         # 设置标签页
         self._settings_tab = ttk.Frame(self._notebook)
         self._notebook.add(self._settings_tab, text="  设置  ")
@@ -1737,16 +2285,6 @@ class MainWindow:
             on_config_change=self._on_config_change,
         )
         self._settings_panel.pack(fill=tk.BOTH, expand=True)
-
-        # 旅途规划标签页
-        self._journey_tab = ttk.Frame(self._notebook)
-        self._notebook.add(self._journey_tab, text="  旅途规划  ")
-
-        self._journey_panel = JourneyPlannerPanel(
-            self._journey_tab,
-            on_switch_to_query=lambda: self._notebook.select(self._query_tab),
-        )
-        self._journey_panel.pack(fill=tk.BOTH, expand=True)
 
         # 状态栏
         self._status_bar = ttk.Frame(self._root, relief=tk.SUNKEN)

@@ -1,0 +1,114 @@
+[
+  {
+    "subject": "Python",
+    "keywords": ["python", "编程", "代码", "爬虫", "数据分析"],
+    "courses": [
+      {"name": "Python零基础入门到精通", "platform": "B站", "teacher": "黑马程序员", "duration_per_lesson": 25, "lessons": 200, "description": "从零开始系统学习Python，适合零基础入门"},
+      {"name": "Python数据分析（Pandas/NumPy）", "platform": "B站", "teacher": "莫烦Python", "duration_per_lesson": 15, "lessons": 60, "description": "专注数据处理和分析，讲解清晰易懂"},
+      {"name": "Python网络爬虫实战", "platform": "B站", "teacher": "Python编程从入门到实践", "duration_per_lesson": 20, "lessons": 40, "description": "从requests到scrapy，爬虫技术全栈"},
+      {"name": "Python语言程序设计", "platform": "中国大学MOOC", "teacher": "嵩天（北京理工大学）", "duration_per_lesson": 30, "lessons": 50, "description": "国家级精品课，Python入门首选"},
+      {"name": "Python深度学习（PyTorch）", "platform": "B站", "teacher": "李沐（亚马逊首席科学家）", "duration_per_lesson": 45, "lessons": 35, "description": "动手学深度学习，理论与实践结合"}
+    ]
+  },
+  {
+    "subject": "Java",
+    "keywords": ["java", "编程", "后端", "spring"],
+    "courses": [
+      {"name": "Java零基础入门", "platform": "B站", "teacher": "黑马程序员", "duration_per_lesson": 30, "lessons": 180, "description": "Java入门到就业的系统课程"},
+      {"name": "Spring Boot企业级开发", "platform": "B站", "teacher": "尚硅谷", "duration_per_lesson": 35, "lessons": 100, "description": "Spring全家桶实战教学"},
+      {"name": "Java程序设计", "platform": "中国大学MOOC", "teacher": "翁恺（浙江大学）", "duration_per_lesson": 25, "lessons": 60, "description": "翁恺老师的课深入浅出，广受好评"}
+    ]
+  },
+  {
+    "subject": "英语",
+    "keywords": ["英语", "英文", "单词", "口语", "听力", "雅思", "托福"],
+    "courses": [
+      {"name": "英语单词高效记忆法", "platform": "B站", "teacher": "英语兔", "duration_per_lesson": 10, "lessons": 50, "description": "词根词缀记忆法，告别死记硬背"},
+      {"name": "BBC 6 Minute English", "platform": "BBC", "teacher": "BBC Learning English", "duration_per_lesson": 6, "lessons": 200, "description": "每集6分钟，适合每日听力训练"},
+      {"name": "英语口语从零到流利", "platform": "B站", "teacher": "Real麦克老师", "duration_per_lesson": 12, "lessons": 80, "description": "美式口语教学，发音纠正+日常对话"},
+      {"name": "新概念英语1-4册精讲", "platform": "B站", "teacher": "李延隆", "duration_per_lesson": 40, "lessons": 144, "description": "经典教材逐课精讲"},
+      {"name": "雅思听力满分攻略", "platform": "B站", "teacher": "雅思哥", "duration_per_lesson": 20, "lessons": 30, "description": "雅思听力技巧与真题解析"}
+    ]
+  },
+  {
+    "subject": "日语",
+    "keywords": ["日语", "日文", "N1", "N2", "新标日"],
+    "courses": [
+      {"name": "新标准日本语初级", "platform": "B站", "teacher": "葉子先生酱", "duration_per_lesson": 25, "lessons": 48, "description": "零基础到N4水平，讲解细致"},
+      {"name": "大家的日语", "platform": "B站", "teacher": "安宁老师", "duration_per_lesson": 30, "lessons": 50, "description": "实用日语教学，侧重口语和应用"},
+      {"name": "日语N2文法精讲", "platform": "B站", "teacher": "Hero3046", "duration_per_lesson": 20, "lessons": 60, "description": "N2语法系统梳理"}
+    ]
+  },
+  {
+    "subject": "高等数学",
+    "keywords": ["高数", "数学", "微积分", "线代", "概率"],
+    "courses": [
+      {"name": "高等数学（同济版）精讲", "platform": "B站", "teacher": "宋浩老师", "duration_per_lesson": 45, "lessons": 120, "description": "超级详细的板书讲解，期末考试救星"},
+      {"name": "线性代数", "platform": "B站", "teacher": "3Blue1Brown（中译）", "duration_per_lesson": 15, "lessons": 16, "description": "用动画直观理解线代的几何意义"},
+      {"name": "概率论与数理统计", "platform": "中国大学MOOC", "teacher": "陈希孺（中科大）", "duration_per_lesson": 35, "lessons": 40, "description": "严谨的概率统计课程"}
+    ]
+  },
+  {
+    "subject": "考研",
+    "keywords": ["考研", "政治", "肖秀荣", "张宇"],
+    "courses": [
+      {"name": "考研政治全程班", "platform": "B站", "teacher": "徐涛", "duration_per_lesson": 40, "lessons": 80, "description": "政治知识点全面讲解，风趣幽默"},
+      {"name": "考研数学（张宇）", "platform": "B站", "teacher": "张宇", "duration_per_lesson": 50, "lessons": 100, "description": "考研数学经典课程"},
+      {"name": "考研英语阅读精讲", "platform": "B站", "teacher": "唐迟", "duration_per_lesson": 30, "lessons": 50, "description": "考研英语阅读逻辑与方法"}
+    ]
+  },
+  {
+    "subject": "摄影",
+    "keywords": ["摄影", "拍照", "相机", "构图", "调色"],
+    "courses": [
+      {"name": "摄影从入门到精通", "platform": "B站", "teacher": "影视飓风", "duration_per_lesson": 20, "lessons": 30, "description": "专业摄影师教你拍出大片感"},
+      {"name": "手机摄影技巧大全", "platform": "B站", "teacher": "摄影师顾俊", "duration_per_lesson": 10, "lessons": 40, "description": "用手机也能拍出好照片"},
+      {"name": "Lightroom后期调色教程", "platform": "B站", "teacher": "Thomas看看世界", "duration_per_lesson": 15, "lessons": 25, "description": "风光摄影后期处理全流程"}
+    ]
+  },
+  {
+    "subject": "绘画",
+    "keywords": ["绘画", "画画", "素描", "插画", "手绘", "Procreate"],
+    "courses": [
+      {"name": "零基础学素描", "platform": "B站", "teacher": "素描大师", "duration_per_lesson": 20, "lessons": 50, "description": "从线条到明暗，系统学素描"},
+      {"name": "Procreate插画入门", "platform": "B站", "teacher": "小林同学", "duration_per_lesson": 15, "lessons": 30, "description": "iPad画画入门教程"},
+      {"name": "水彩画基础教程", "platform": "B站", "teacher": "水彩画家黄有维", "duration_per_lesson": 25, "lessons": 35, "description": "从工具到技法，水彩入门全解"}
+    ]
+  },
+  {
+    "subject": "理财投资",
+    "keywords": ["理财", "投资", "股票", "基金", "财务"],
+    "courses": [
+      {"name": "小白理财入门", "platform": "B站", "teacher": "简七理财", "duration_per_lesson": 15, "lessons": 30, "description": "零基础理财知识，通俗易懂"},
+      {"name": "基金定投实操指南", "platform": "B站", "teacher": "力哥说理财", "duration_per_lesson": 18, "lessons": 25, "description": "基金投资入门与实操"},
+      {"name": "财务报表分析", "platform": "B站", "teacher": "财务分析师老李", "duration_per_lesson": 30, "lessons": 40, "description": "读懂公司财报，价值投资必备"}
+    ]
+  },
+  {
+    "subject": "前端开发",
+    "keywords": ["前端", "HTML", "CSS", "JavaScript", "React", "Vue"],
+    "courses": [
+      {"name": "Web前端入门（HTML+CSS+JS）", "platform": "B站", "teacher": "黑马程序员", "duration_per_lesson": 35, "lessons": 150, "description": "前端三件套系统学习"},
+      {"name": "Vue.js从入门到实战", "platform": "B站", "teacher": "尚硅谷", "duration_per_lesson": 30, "lessons": 100, "description": "Vue3全家桶项目实战"},
+      {"name": "React实战教程", "platform": "B站", "teacher": "技术胖", "duration_per_lesson": 25, "lessons": 60, "description": "React Hooks + TypeScript实战"}
+    ]
+  },
+  {
+    "subject": "历史",
+    "keywords": ["历史", "中国史", "世界史", "朝代"],
+    "courses": [
+      {"name": "中国通史", "platform": "B站", "teacher": "纪录片《中国通史》", "duration_per_lesson": 45, "lessons": 100, "description": "央视出品，从远古到明清的系统中国历史"},
+      {"name": "袁腾飞讲历史", "platform": "B站", "teacher": "袁腾飞", "duration_per_lesson": 30, "lessons": 80, "description": "通俗有趣的历史讲述"},
+      {"name": "世界历史地图演变", "platform": "B站", "teacher": "历史地图社", "duration_per_lesson": 10, "lessons": 50, "description": "用地图动画呈现世界历史进程"}
+    ]
+  },
+  {
+    "subject": "心理学",
+    "keywords": ["心理", "情绪", "认知", "自我提升"],
+    "courses": [
+      {"name": "心理学导论", "platform": "B站", "teacher": "CrashCourse（中文字幕）", "duration_per_lesson": 10, "lessons": 40, "description": "动画形式讲解心理学基础概念"},
+      {"name": "哈佛大学幸福课（积极心理学）", "platform": "网易公开课", "teacher": "Tal Ben-Shahar", "duration_per_lesson": 60, "lessons": 23, "description": "哈佛最受欢迎的课程之一"},
+      {"name": "非暴力沟通", "platform": "B站", "teacher": "樊登读书", "duration_per_lesson": 45, "lessons": 15, "description": "学习有效沟通和情绪管理"}
+    ]
+  }
+]
