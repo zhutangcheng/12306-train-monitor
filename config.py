@@ -19,6 +19,7 @@ DEFAULT_CONFIG = {
     "favorite_routes": [],
     "window_geometry": "1100x700",
     "theme": "default",
+    "journey_reminder_dont_show": False,
 }
 
 
@@ -33,6 +34,7 @@ class Config:
     favorite_routes: list = field(default_factory=list)
     window_geometry: str = "1100x700"
     theme: str = "default"
+    journey_reminder_dont_show: bool = False
 
     @classmethod
     def load(cls) -> "Config":
@@ -59,6 +61,7 @@ class Config:
             "favorite_routes": self.favorite_routes,
             "window_geometry": self.window_geometry,
             "theme": self.theme,
+            "journey_reminder_dont_show": self.journey_reminder_dont_show,
         }
         with open(CONFIG_FILE, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
