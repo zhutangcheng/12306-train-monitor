@@ -5,6 +5,7 @@
   "auto_start_monitor": false,
   "minimize_browser": true,
   "favorite_routes": [],
-  "window_geometry": "1162x730+372+115",
-  "theme": "default"
+  "window_geometry": "1707x976+-77+35",
+  "theme": "default",
+  "journey_reminder_dont_show": true
 }

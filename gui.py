@@ -2,12 +2,16 @@
 GUI界面模块（tkinter）
 提供车票查询、结果显示、监控管理的图形界面
 """
+import sys
 import os
 import re
 import queue
 import threading
 import tkinter as tk
+from PIL import Image, ImageTk
 from tkinter import ttk, messagebox, scrolledtext
+import tkinter.font as tkfont
+import customtkinter as ctk
 from datetime import datetime, timedelta
 from typing import Optional
 
@@ -19,7 +23,7 @@ from monitor import (
 )
 from journey_planner import (
     Activity, JourneyPlanner, JourneyPlan,
-    plan_to_text, plan_to_json, format_minutes,
+    plan_to_text, plan_to_json, format_minutes, minutes_to_clock,
     CATEGORY_COLORS, CATEGORY_NAMES,
     load_movies_db, search_movies, get_movie_duration,
     load_courses_db, search_courses, get_course_subjects,
@@ -28,7 +32,7 @@ from journey_planner import (
 # 系统托盘相关
 try:
     import pystray
-    from PIL import Image, ImageDraw, ImageFont
+    from PIL import ImageDraw, ImageFont
     _TRAY_AVAILABLE = True
 except ImportError:
     _TRAY_AVAILABLE = False
@@ -58,13 +62,172 @@ def _create_tray_icon_image():
 
 
 # ============================================================
+# 圆角按钮（Canvas 绘制，替代 ttk.Button）
+# ============================================================
+
+class RoundedButton(tk.Canvas):
+    """圆角按钮 — Canvas 绘制圆角矩形，支持 hover / press / disabled 状态"""
+
+    # 颜色预设
+    COLORS = {
+        "primary":  {"bg": "#1976D2", "hover": "#1565C0", "press": "#0D47A1"},
+        "secondary": {"bg": "#455A64", "hover": "#37474F", "press": "#263238"},
+        "danger":   {"bg": "#D32F2F", "hover": "#C62828", "press": "#B71C1C"},
+        "success":  {"bg": "#388E3C", "hover": "#2E7D32", "press": "#1B5E20"},
+    }
+    DISABLED_BG = "#BDBDBD"
+    DISABLED_FG = "#9E9E9E"
+    RADIUS = 32
+    PAD_X = 36
+    PAD_Y = 14
+
+    def __init__(self, parent, text="", command=None, width=None,
+                 color="primary", font=None, padding=None, **kwargs):
+        self._text = text
+        self._command = command
+        self._color_key = color
+        self._colors = self.COLORS.get(color, self.COLORS["primary"])
+        self._state = tk.NORMAL
+        self._hovering = False
+
+        # 字体
+        if font is None:
+            self._font = (FONT_FAMILY, FONT_SIZE)
+        else:
+            self._font = font
+
+        # padding
+        if padding is None:
+            px, py = self.PAD_X, self.PAD_Y
+        else:
+            px, py = padding[0], padding[1]
+
+        # 测量文字尺寸
+        tk_font = tkfont.Font(font=self._font)
+        text_w = tk_font.measure(self._text) + 4
+        text_h = tk_font.metrics("linespace")
+
+        # Canvas 尺寸
+        cw = width if width else text_w + px * 2
+        ch = text_h + py * 2
+
+        # 剥离 layout 相关的 kwargs（这些由 pack/grid/place 处理）
+        layout_keys = {"side", "fill", "expand", "anchor", "padx", "pady",
+                       "ipadx", "ipady", "row", "column", "columnspan",
+                       "rowspan", "sticky", "relx", "rely", "relwidth",
+                       "relheight", "x", "y"}
+        canvas_kwargs = {k: v for k, v in kwargs.items() if k not in layout_keys}
+        super().__init__(parent, width=cw, height=ch,
+                         highlightthickness=0, borderwidth=0, **canvas_kwargs)
+
+        # 绘制初始状态
+        self._draw()
+
+        # 事件绑定
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<Button-1>", self._on_click)
+        self.bind("<ButtonRelease-1>", self._on_release)
+
+    def _draw(self):
+        """绘制按钮"""
+        self.delete("all")
+        w = self.winfo_reqwidth() or int(self["width"])
+        h = self.winfo_reqheight() or int(self["height"])
+        r = self.RADIUS
+
+        if self._state == tk.DISABLED:
+            bg = self.DISABLED_BG
+            fg = self.DISABLED_FG
+        elif self._hovering and self._state == tk.NORMAL:
+            bg = self._colors["press"] if self._pressed else self._colors["hover"]
+        else:
+            bg = self._colors["bg"]
+        fg = "#FFFFFF"
+
+        # 圆角矩形
+        self._rounded_rect(0, 0, w, h, r, fill=bg, outline=bg)
+        # 文字
+        self.create_text(w // 2, h // 2, text=self._text, fill=fg,
+                         font=self._font, anchor=tk.CENTER)
+
+    def _rounded_rect(self, x1, y1, x2, y2, r, **kwargs):
+        """在自身 Canvas 上绘制圆角矩形"""
+        return self.create_polygon(
+            x1 + r, y1,  x2 - r, y1,  x2, y1,  x2, y1 + r,
+            x2, y2 - r,  x2, y2,  x2 - r, y2,
+            x1 + r, y2,  x1, y2,  x1, y2 - r,
+            x1, y1 + r,  x1, y1,
+            smooth=True, **kwargs,
+        )
+
+    def _on_enter(self, _event):
+        if self._state == tk.NORMAL:
+            self._hovering = True
+            self._pressed = False
+            self._draw()
+
+    def _on_leave(self, _event):
+        self._hovering = False
+        self._pressed = False
+        self._draw()
+
+    def _on_click(self, _event):
+        if self._state == tk.NORMAL:
+            self._pressed = True
+            self._draw()
+
+    def _on_release(self, _event):
+        if self._state == tk.NORMAL and self._pressed:
+            self._pressed = False
+            self._draw()
+            if self._command:
+                self._command()
+
+    def config(self, **kwargs):
+        """兼容 ttk.Button 的 config 接口"""
+        if "text" in kwargs:
+            self._text = kwargs.pop("text")
+        if "command" in kwargs:
+            self._command = kwargs.pop("command")
+        if "state" in kwargs:
+            st = kwargs.pop("state")
+            self._state = tk.NORMAL if st in ("normal", tk.NORMAL, True) else tk.DISABLED
+            if self._state == tk.DISABLED:
+                self._hovering = False
+                self._pressed = False
+                self.unbind("<Enter>")
+                self.unbind("<Leave>")
+                self.unbind("<Button-1>")
+                self.unbind("<ButtonRelease-1>")
+            else:
+                self.bind("<Enter>", self._on_enter)
+                self.bind("<Leave>", self._on_leave)
+                self.bind("<Button-1>", self._on_click)
+                self.bind("<ButtonRelease-1>", self._on_release)
+        if "color" in kwargs:
+            ck = kwargs.pop("color")
+            self._color_key = ck
+            self._colors = self.COLORS.get(ck, self.COLORS["primary"])
+        super().config(**kwargs)
+        self._draw()
+
+    def configure(self, **kwargs):
+        self.config(**kwargs)
+
+    cget = tk.Canvas.cget
+
+    _pressed = False
+
+
+# ============================================================
 # 样式常量
 # ============================================================
 
 FONT_FAMILY = "Microsoft YaHei"
-FONT_SIZE = 10
-FONT_SIZE_SMALL = 9
-FONT_SIZE_TITLE = 12
+FONT_SIZE = 18
+FONT_SIZE_SMALL = 14
+FONT_SIZE_TITLE = 22
 
 # 座位颜色
 COLOR_AVAILABLE = "#d4edda"     # 有票 - 绿色背景
@@ -77,7 +240,7 @@ COLOR_NOT_APPLICABLE = "#e2e3e5"  # 不适用 - 灰色
 # 自定义控件
 # ============================================================
 
-class AutocompleteEntry(ttk.Frame):
+class AutocompleteEntry(ctk.CTkFrame):
     """带自动补全的输入框"""
 
     def __init__(self, parent, search_func, on_select=None, placeholder="", **kwargs):
@@ -89,7 +252,7 @@ class AutocompleteEntry(ttk.Frame):
             on_select: 选择回调 (name, code) -> None
             placeholder: 占位文本
         """
-        super().__init__(parent)
+        super().__init__(parent, fg_color="transparent")
         self._search_func = search_func
         self._on_select = on_select
         self._placeholder = placeholder
@@ -175,7 +338,7 @@ class AutocompleteEntry(ttk.Frame):
             self._dropdown.wm_attributes("-topmost", True)
 
             # Listbox + Scrollbar
-            frame = ttk.Frame(self._dropdown)
+            frame = ctk.CTkFrame(self._dropdown, fg_color="transparent")
             frame.pack(fill=tk.BOTH, expand=True)
 
             scrollbar = ttk.Scrollbar(frame, orient=tk.VERTICAL)
@@ -279,11 +442,11 @@ class AutocompleteEntry(ttk.Frame):
 # 查询面板
 # ============================================================
 
-class QueryPanel(ttk.Frame):
+class QueryPanel(ctk.CTkFrame):
     """车票查询面板"""
 
     def __init__(self, parent, api: TicketAPI, on_query, **kwargs):
-        super().__init__(parent, **kwargs)
+        super().__init__(parent, fg_color="transparent", **kwargs)
         self._api = api
         self._on_query = on_query  # callback(from_code, to_code, date)
 
@@ -291,12 +454,12 @@ class QueryPanel(ttk.Frame):
 
     def _create_widgets(self):
         # 主容器
-        main = ttk.Frame(self)
+        main = ctk.CTkFrame(self, fg_color="transparent")
         main.pack(fill=tk.X, padx=10, pady=10)
 
         # 第一行：出发站、交换按钮、到达站
-        row1 = ttk.Frame(main)
-        row1.pack(fill=tk.X, pady=(0, 5))
+        row1 = ctk.CTkFrame(main, fg_color="transparent")
+        row1.pack(fill=tk.X, pady=(0, 10))
 
         ttk.Label(row1, text="出发站:", font=(FONT_FAMILY, FONT_SIZE)).pack(side=tk.LEFT, padx=(0, 5))
         self._from_entry = AutocompleteEntry(
@@ -307,7 +470,7 @@ class QueryPanel(ttk.Frame):
         self._from_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 5))
 
         # 交换按钮
-        swap_btn = ttk.Button(row1, text="⇄", width=3, command=self._swap_stations)
+        swap_btn = RoundedButton(row1, text="⇄", command=self._swap_stations, color="primary")
         swap_btn.pack(side=tk.LEFT, padx=(0, 5))
 
         ttk.Label(row1, text="到达站:", font=(FONT_FAMILY, FONT_SIZE)).pack(side=tk.LEFT, padx=(0, 5))
@@ -319,8 +482,8 @@ class QueryPanel(ttk.Frame):
         self._to_entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         # 第二行：日期、查询按钮
-        row2 = ttk.Frame(main)
-        row2.pack(fill=tk.X, pady=(5, 0))
+        row2 = ctk.CTkFrame(main, fg_color="transparent")
+        row2.pack(fill=tk.X, pady=(10, 0))
 
         ttk.Label(row2, text="乘车日期:", font=(FONT_FAMILY, FONT_SIZE)).pack(side=tk.LEFT, padx=(0, 5))
 
@@ -329,16 +492,19 @@ class QueryPanel(ttk.Frame):
         self._date_entry.pack(side=tk.LEFT, padx=(0, 5))
 
         # 日期快捷按钮
-        ttk.Button(row2, text="今天", width=4, command=lambda: self._set_date(0)).pack(side=tk.LEFT, padx=2)
-        ttk.Button(row2, text="明天", width=4, command=lambda: self._set_date(1)).pack(side=tk.LEFT, padx=2)
-        ttk.Button(row2, text="后天", width=4, command=lambda: self._set_date(2)).pack(side=tk.LEFT, padx=2)
+        RoundedButton(row2, text="今天", command=lambda: self._set_date(0),
+                      color="secondary").pack(side=tk.LEFT, padx=2)
+        RoundedButton(row2, text="明天", command=lambda: self._set_date(1),
+                      color="secondary").pack(side=tk.LEFT, padx=2)
+        RoundedButton(row2, text="后天", command=lambda: self._set_date(2),
+                      color="secondary").pack(side=tk.LEFT, padx=2)
 
         # 查询按钮
-        self._query_btn = ttk.Button(row2, text="🔍 查询车次", command=self._do_query)
+        self._query_btn = RoundedButton(row2, text="🔍 查询车次", command=self._do_query, color="primary")
         self._query_btn.pack(side=tk.RIGHT, padx=(10, 0))
 
         # 常用线路
-        row3 = ttk.Frame(main)
+        row3 = ctk.CTkFrame(main, fg_color="transparent")
         row3.pack(fill=tk.X, pady=(10, 0))
         ttk.Label(row3, text="常用线路:", font=(FONT_FAMILY, FONT_SIZE_SMALL), foreground="gray").pack(side=tk.LEFT)
 
@@ -401,16 +567,16 @@ class QueryPanel(ttk.Frame):
 # 结果显示面板
 # ============================================================
 
-class ResultPanel(ttk.Frame):
+class ResultPanel(ctk.CTkFrame):
     """车次查询结果面板"""
 
     # 默认显示的座位列
     DEFAULT_SEAT_COLUMNS = ["swz", "zy", "ze", "rw", "yw", "yz", "wz"]
 
     def __init__(self, parent, on_add_monitor=None, on_plan_journey=None, **kwargs):
-        super().__init__(parent, **kwargs)
+        super().__init__(parent, fg_color="transparent", **kwargs)
         self._on_add_monitor = on_add_monitor  # callback(selected_trains)
-        self._on_plan_journey = on_plan_journey  # callback(duration_str, train_no)
+        self._on_plan_journey = on_plan_journey  # callback(duration_str, train_no, start_time, arrive_time)
         self._trains = []
         self._check_vars = {}  # train_no -> tk.BooleanVar
 
@@ -418,18 +584,20 @@ class ResultPanel(ttk.Frame):
 
     def _create_widgets(self):
         # 工具栏
-        toolbar = ttk.Frame(self)
-        toolbar.pack(fill=tk.X, padx=10, pady=(5, 0))
+        toolbar = ctk.CTkFrame(self, fg_color="transparent")
+        toolbar.pack(fill=tk.X, padx=10, pady=(10, 0))
 
         ttk.Label(toolbar, text="查询结果", font=(FONT_FAMILY, FONT_SIZE_TITLE, "bold")).pack(side=tk.LEFT)
 
         self._result_count_label = ttk.Label(toolbar, text="", font=(FONT_FAMILY, FONT_SIZE_SMALL))
         self._result_count_label.pack(side=tk.LEFT, padx=(10, 0))
 
-        self._add_monitor_btn = ttk.Button(
-            toolbar, text="➕ 加入监控", command=self._add_to_monitor, state=tk.DISABLED
+        self._add_monitor_btn = RoundedButton(
+            toolbar, text="➕ 加入监控", command=self._add_to_monitor,
+            color="primary",
         )
         self._add_monitor_btn.pack(side=tk.RIGHT)
+        self._add_monitor_btn.config(state=tk.DISABLED)
 
         self._select_all_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(
@@ -437,8 +605,8 @@ class ResultPanel(ttk.Frame):
         ).pack(side=tk.RIGHT, padx=(0, 10))
 
         # Treeview容器
-        tree_frame = ttk.Frame(self)
-        tree_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=5)
+        tree_frame = ctk.CTkFrame(self, fg_color="transparent")
+        tree_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
 
         # 创建Treeview
         columns = ["check", "train_no", "type", "station_route", "time_display", "duration"]
@@ -453,18 +621,18 @@ class ResultPanel(ttk.Frame):
             selectmode="extended",
         )
 
-        # 配置列标题和宽度
+        # 配置列标题和宽度（适配大字号）
         col_config = {
-            "check": ("选择", 40),
-            "train_no": ("车次", 80),
-            "type": ("类型", 50),
-            "station_route": ("出发站 → 到达站", 160),
-            "time_display": ("发时 → 到时", 110),
-            "duration": ("历时", 70),
+            "check": ("选择", 60),
+            "train_no": ("车次", 120),
+            "type": ("类型", 80),
+            "station_route": ("出发站 → 到达站", 260),
+            "time_display": ("发时 → 到时", 180),
+            "duration": ("历时", 110),
         }
         seat_names = {sk: SEAT_TYPE_MAP.get(sk, sk) for sk in self.DEFAULT_SEAT_COLUMNS}
         for sk in self.DEFAULT_SEAT_COLUMNS:
-            col_config[f"seat_{sk}"] = (seat_names[sk], 65)
+            col_config[f"seat_{sk}"] = (seat_names[sk], 100)
 
         for col_id, (title, width) in col_config.items():
             self._tree.heading(col_id, text=title)
@@ -489,13 +657,14 @@ class ResultPanel(ttk.Frame):
         # 绑定事件
         self._tree.bind("<Button-1>", self._on_tree_click)
 
-        # 右键菜单
-        self._context_menu = tk.Menu(self, tearoff=0)
-        self._context_menu.add_command(label="➕ 加入监控", command=self._add_to_monitor)
-        self._context_menu.add_command(label="📋 规划此趟旅途", command=self._plan_journey)
+        # 右键菜单（大字号）
+        menu_font = (FONT_FAMILY, FONT_SIZE)
+        self._context_menu = tk.Menu(self, tearoff=0, font=menu_font)
+        self._context_menu.add_command(label="➕ 加入监控", command=self._add_to_monitor, font=menu_font)
+        self._context_menu.add_command(label="📋 规划此趟旅途", command=self._plan_journey, font=menu_font)
         self._context_menu.add_separator()
-        self._context_menu.add_command(label="全选", command=lambda: self._select_all_var.set(True) or self._toggle_select_all())
-        self._context_menu.add_command(label="取消全选", command=lambda: self._select_all_var.set(False) or self._toggle_select_all())
+        self._context_menu.add_command(label="全选", command=lambda: self._select_all_var.set(True) or self._toggle_select_all(), font=menu_font)
+        self._context_menu.add_command(label="取消全选", command=lambda: self._select_all_var.set(False) or self._toggle_select_all(), font=menu_font)
         self._tree.bind("<Button-3>", self._show_context_menu)
 
         # 标签
@@ -688,8 +857,17 @@ class ResultPanel(ttk.Frame):
         train_no = values[1]
         duration_str = values[5]  # 历时字段
 
+        # 查找发车/到站时间
+        start_time = ""
+        arrive_time = ""
+        for train in self._trains:
+            if train.get("train_no") == train_no:
+                start_time = train.get("start_time", "")
+                arrive_time = train.get("arrive_time", "")
+                break
+
         if self._on_plan_journey:
-            self._on_plan_journey(duration_str, train_no)
+            self._on_plan_journey(duration_str, train_no, start_time, arrive_time)
 
     def get_selected_trains(self) -> list:
         """获取选中的车次"""
@@ -703,14 +881,14 @@ class ResultPanel(ttk.Frame):
 # 监控面板
 # ============================================================
 
-class MonitorPanel(ttk.Frame):
+class MonitorPanel(ctk.CTkFrame):
     """监控任务管理面板"""
 
     # 详情面板显示的座位列 (简化版，展示核心座位)
     DETAIL_SEAT_COLUMNS = ["swz", "zy", "ze", "rw", "yw", "yz", "wz"]
 
     def __init__(self, parent, monitor_engine: MonitorEngine, config: Config, **kwargs):
-        super().__init__(parent, **kwargs)
+        super().__init__(parent, fg_color="transparent", **kwargs)
         self._engine = monitor_engine
         self._config = config
         self._task_trains: dict[str, list] = {}  # task_id → 最近查到的车次数据
@@ -719,27 +897,28 @@ class MonitorPanel(ttk.Frame):
 
     def _create_widgets(self):
         # 工具栏
-        toolbar = ttk.Frame(self)
+        toolbar = ctk.CTkFrame(self, fg_color="transparent")
         toolbar.pack(fill=tk.X, padx=10, pady=(10, 0))
 
         ttk.Label(toolbar, text="监控任务", font=(FONT_FAMILY, FONT_SIZE_TITLE, "bold")).pack(side=tk.LEFT)
 
-        self._pause_btn = ttk.Button(toolbar, text="⏸ 全部暂停", command=self._toggle_pause)
+        self._pause_btn = RoundedButton(toolbar, text="⏸ 全部暂停", command=self._toggle_pause,
+                                          color="secondary")
         self._pause_btn.pack(side=tk.RIGHT, padx=2)
 
-        self._remove_all_btn = ttk.Button(
-            toolbar, text="清空全部", command=self._remove_all_tasks
-        )
+        self._remove_all_btn = RoundedButton(toolbar, text="清空全部", command=self._remove_all_tasks,
+                                              color="danger")
         self._remove_all_btn.pack(side=tk.RIGHT, padx=2)
 
-        self._remove_btn = ttk.Button(
-            toolbar, text="删除选中", command=self._remove_selected, state=tk.DISABLED
+        self._remove_btn = RoundedButton(
+            toolbar, text="删除选中", command=self._remove_selected, color="danger",
         )
+        self._remove_btn.config(state=tk.DISABLED)
         self._remove_btn.pack(side=tk.RIGHT, padx=2)
 
         # 任务列表
-        list_frame = ttk.Frame(self)
-        list_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=5)
+        list_frame = ctk.CTkFrame(self, fg_color="transparent")
+        list_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
 
         columns = ("task_id", "route", "date", "trains", "seats", "interval", "last_check", "status")
         self._task_tree = ttk.Treeview(
@@ -751,13 +930,13 @@ class MonitorPanel(ttk.Frame):
 
         col_config = {
             "task_id": ("ID", 0),  # 隐藏
-            "route": ("路线", 130),
-            "date": ("日期", 90),
-            "trains": ("监控车次", 120),
-            "seats": ("目标座位", 120),
-            "interval": ("间隔", 55),
-            "last_check": ("上次检查", 90),
-            "status": ("状态", 80),
+            "route": ("路线", 220),
+            "date": ("日期", 150),
+            "trains": ("监控车次", 200),
+            "seats": ("目标座位", 200),
+            "interval": ("间隔", 90),
+            "last_check": ("上次检查", 150),
+            "status": ("状态", 130),
         }
         for col_id, (title, width) in col_config.items():
             self._task_tree.heading(col_id, text=title)
@@ -784,7 +963,7 @@ class MonitorPanel(ttk.Frame):
 
         # 当前余票详情面板
         detail_frame = ttk.LabelFrame(self, text="当前余票（选中任务后显示）", padding=5)
-        detail_frame.pack(fill=tk.BOTH, expand=False, padx=10, pady=(5, 0))
+        detail_frame.pack(fill=tk.BOTH, expand=False, padx=10, pady=(10, 0))
 
         # 详情面板中的 Treeview
         detail_columns = ["d_train_no", "d_type", "d_route", "d_time", "d_duration"]
@@ -799,15 +978,15 @@ class MonitorPanel(ttk.Frame):
         )
 
         d_col_config = {
-            "d_train_no": ("车次", 70),
-            "d_type": ("类型", 40),
-            "d_route": ("出发站 → 到达站", 140),
-            "d_time": ("发时 → 到时", 100),
-            "d_duration": ("历时", 60),
+            "d_train_no": ("车次", 110),
+            "d_type": ("类型", 70),
+            "d_route": ("出发站 → 到达站", 240),
+            "d_time": ("发时 → 到时", 170),
+            "d_duration": ("历时", 100),
         }
         seat_names = {sk: SEAT_TYPE_MAP.get(sk, sk) for sk in self.DETAIL_SEAT_COLUMNS}
         for sk in self.DETAIL_SEAT_COLUMNS:
-            d_col_config[f"d_seat_{sk}"] = (seat_names[sk], 55)
+            d_col_config[f"d_seat_{sk}"] = (seat_names[sk], 90)
 
         for col_id, (title, width) in d_col_config.items():
             self._detail_tree.heading(col_id, text=title)
@@ -1104,11 +1283,11 @@ class MonitorPanel(ttk.Frame):
 # 设置面板
 # ============================================================
 
-class SettingsPanel(ttk.Frame):
+class SettingsPanel(ctk.CTkFrame):
     """设置面板"""
 
     def __init__(self, parent, config: Config, api: TicketAPI, on_config_change=None, **kwargs):
-        super().__init__(parent, **kwargs)
+        super().__init__(parent, fg_color="transparent", **kwargs)
         self._config = config
         self._api = api
         self._on_config_change = on_config_change
@@ -1117,45 +1296,46 @@ class SettingsPanel(ttk.Frame):
         self._load_config()
 
     def _create_widgets(self):
-        main = ttk.Frame(self)
+        main = ctk.CTkFrame(self, fg_color="transparent")
         main.pack(fill=tk.X, padx=20, pady=20)
 
         # 浏览器选择
-        row1 = ttk.Frame(main)
-        row1.pack(fill=tk.X, pady=5)
+        row1 = ctk.CTkFrame(main, fg_color="transparent")
+        row1.pack(fill=tk.X, pady=10)
         ttk.Label(row1, text="浏览器:", font=(FONT_FAMILY, FONT_SIZE), width=12).pack(side=tk.LEFT)
         self._browser_var = tk.StringVar(value="edge")
         browser_combo = ttk.Combobox(
             row1, textvariable=self._browser_var,
             values=["chrome", "edge", "firefox", "opera", "brave"],
-            state="readonly", width=15,
+            state="readonly", width=30, font=(FONT_FAMILY, FONT_SIZE + 6),
         )
         browser_combo.pack(side=tk.LEFT)
 
-        ttk.Button(row1, text="重新加载Cookie", command=self._reload_cookies).pack(side=tk.LEFT, padx=(10, 0))
+        RoundedButton(row1, text="重新加载Cookie", command=self._reload_cookies,
+                      color="secondary").pack(side=tk.LEFT, padx=(10, 0))
 
         # 检查间隔
-        row2 = ttk.Frame(main)
-        row2.pack(fill=tk.X, pady=5)
+        row2 = ctk.CTkFrame(main, fg_color="transparent")
+        row2.pack(fill=tk.X, pady=10)
         ttk.Label(row2, text="监控间隔:", font=(FONT_FAMILY, FONT_SIZE), width=12).pack(side=tk.LEFT)
         self._interval_var = tk.IntVar(value=30)
         interval_spin = ttk.Spinbox(
             row2, from_=10, to=600, increment=5,
-            textvariable=self._interval_var, width=8,
+            textvariable=self._interval_var, width=16, font=(FONT_FAMILY, FONT_SIZE + 6),
         )
         interval_spin.pack(side=tk.LEFT)
         ttk.Label(row2, text="秒 (10-600)", font=(FONT_FAMILY, FONT_SIZE_SMALL)).pack(side=tk.LEFT, padx=5)
 
         # 通知开关
-        row3 = ttk.Frame(main)
-        row3.pack(fill=tk.X, pady=5)
+        row3 = ctk.CTkFrame(main, fg_color="transparent")
+        row3.pack(fill=tk.X, pady=10)
         ttk.Label(row3, text="桌面通知:", font=(FONT_FAMILY, FONT_SIZE), width=12).pack(side=tk.LEFT)
         self._notify_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(row3, variable=self._notify_var, text="启用Windows桌面通知").pack(side=tk.LEFT)
 
         # 自动启动监控
-        row4 = ttk.Frame(main)
-        row4.pack(fill=tk.X, pady=5)
+        row4 = ctk.CTkFrame(main, fg_color="transparent")
+        row4.pack(fill=tk.X, pady=10)
         ttk.Label(row4, text="自动监控:", font=(FONT_FAMILY, FONT_SIZE), width=12).pack(side=tk.LEFT)
         self._auto_monitor_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(
@@ -1164,8 +1344,8 @@ class SettingsPanel(ttk.Frame):
         ).pack(side=tk.LEFT)
 
         # 最小化浏览器
-        row5 = ttk.Frame(main)
-        row5.pack(fill=tk.X, pady=5)
+        row5 = ctk.CTkFrame(main, fg_color="transparent")
+        row5.pack(fill=tk.X, pady=10)
         ttk.Label(row5, text="浏览器窗口:", font=(FONT_FAMILY, FONT_SIZE), width=12).pack(side=tk.LEFT)
         self._minimize_browser_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(
@@ -1174,19 +1354,20 @@ class SettingsPanel(ttk.Frame):
         ).pack(side=tk.LEFT)
 
         # 站点列表刷新
-        row6 = ttk.Frame(main)
-        row6.pack(fill=tk.X, pady=5)
+        row6 = ctk.CTkFrame(main, fg_color="transparent")
+        row6.pack(fill=tk.X, pady=10)
         ttk.Label(row6, text="站点列表:", font=(FONT_FAMILY, FONT_SIZE), width=12).pack(side=tk.LEFT)
-        ttk.Button(row6, text="刷新站点列表", command=self._refresh_stations).pack(side=tk.LEFT)
+        RoundedButton(row6, text="刷新站点列表", command=self._refresh_stations,
+                      color="secondary").pack(side=tk.LEFT)
 
         # 保存按钮
-        row7 = ttk.Frame(main)
-        row7.pack(fill=tk.X, pady=(20, 5))
-        ttk.Button(row7, text="💾 保存设置", command=self._save_config).pack(side=tk.LEFT)
+        row7 = ctk.CTkFrame(main, fg_color="transparent")
+        row7.pack(fill=tk.X, pady=(20, 10))
+        RoundedButton(row7, text="💾 保存设置", command=self._save_config, color="primary").pack(side=tk.LEFT)
 
         # 登录状态
-        row8 = ttk.Frame(main)
-        row8.pack(fill=tk.X, pady=10)
+        row8 = ctk.CTkFrame(main, fg_color="transparent")
+        row8.pack(fill=tk.X, pady=20)
         self._login_status = ttk.Label(row7, text="登录状态: 检测中...", font=(FONT_FAMILY, FONT_SIZE))
         self._login_status.pack(side=tk.LEFT)
 
@@ -1247,11 +1428,11 @@ class SettingsPanel(ttk.Frame):
 # 旅途规划面板
 # ============================================================
 
-class JourneyPlannerPanel(ttk.Frame):
+class JourneyPlannerPanel(ctk.CTkFrame):
     """旅途规划面板 V2 — 交互式时间轴 + 卡片编辑 + 电影/课程搜索 + 完成重排"""
 
     def __init__(self, parent, config: Config = None, on_switch_to_query=None, **kwargs):
-        super().__init__(parent, **kwargs)
+        super().__init__(parent, fg_color="transparent", **kwargs)
         self._config = config
         self._on_switch_to_query = on_switch_to_query
         self._current_plan: Optional[JourneyPlan] = None
@@ -1260,6 +1441,9 @@ class JourneyPlannerPanel(ttk.Frame):
         self._orientation = tk.StringVar(value="vertical")   # vertical / horizontal
         self._selected_activity_index: int = -1               # 当前选中的卡片索引
         self._reminder_shown = False                          # 本次会话提醒是否已弹出
+        self._departure_time: str = ""                        # 列车发车时刻 "08:30"
+        self._arrival_time: str = ""                          # 列车到站时刻 "17:45"
+        self._departure_date: str = ""                        # 发车日期 "2026-07-14"
 
         self._create_widgets()
 
@@ -1269,12 +1453,12 @@ class JourneyPlannerPanel(ttk.Frame):
 
     def _create_widgets(self):
         # ---- 顶部输入区 ----
-        top_frame = ttk.Frame(self)
-        top_frame.pack(fill=tk.X, padx=15, pady=(15, 5))
+        top_frame = ctk.CTkFrame(self, fg_color="transparent")
+        top_frame.pack(fill=tk.X, padx=15, pady=(15, 20))
 
         # 标题行
-        title_row = ttk.Frame(top_frame)
-        title_row.pack(fill=tk.X, pady=(0, 8))
+        title_row = ctk.CTkFrame(top_frame, fg_color="transparent")
+        title_row.pack(fill=tk.X, pady=(0, 32))
         ttk.Label(title_row, text="🚄 旅途规划",
                   font=(FONT_FAMILY, FONT_SIZE_TITLE + 2, "bold")).pack(side=tk.LEFT)
         ttk.Label(title_row, text="根据乘车时长和你的身份，生成个性化的旅途时间安排",
@@ -1282,8 +1466,8 @@ class JourneyPlannerPanel(ttk.Frame):
                   side=tk.LEFT, padx=(15, 0))
 
         # 时长输入行
-        duration_row = ttk.Frame(top_frame)
-        duration_row.pack(fill=tk.X, pady=(0, 6))
+        duration_row = ctk.CTkFrame(top_frame, fg_color="transparent")
+        duration_row.pack(fill=tk.X, pady=(0, 24))
 
         ttk.Label(duration_row, text="乘车时长:", font=(FONT_FAMILY, FONT_SIZE)).pack(
             side=tk.LEFT, padx=(0, 8))
@@ -1301,16 +1485,36 @@ class JourneyPlannerPanel(ttk.Frame):
                     font=(FONT_FAMILY, FONT_SIZE)).pack(side=tk.LEFT)
         ttk.Label(duration_row, text=" 分钟", font=(FONT_FAMILY, FONT_SIZE)).pack(side=tk.LEFT)
 
-        ttk.Button(duration_row, text="从查询结果获取",
-                   command=self._switch_to_query).pack(side=tk.LEFT, padx=(15, 0))
+        RoundedButton(duration_row, text="从查询结果获取",
+                      command=self._switch_to_query, color="secondary").pack(side=tk.LEFT, padx=(15, 0))
+
+        # 列车时刻行（可编辑，从查询结果获取时自动填充）
+        self._train_time_row = ctk.CTkFrame(top_frame, fg_color="transparent")
+        self._departure_var = tk.StringVar(value="")
+        self._arrival_var = tk.StringVar(value="")
+
+        ttk.Label(self._train_time_row, text="发车:", font=(FONT_FAMILY, FONT_SIZE)).pack(side=tk.LEFT, padx=(0, 4))
+        self._departure_entry = ttk.Entry(self._train_time_row, textvariable=self._departure_var,
+                                           width=7, font=(FONT_FAMILY, FONT_SIZE),
+                                           justify=tk.CENTER)
+        self._departure_entry.pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Label(self._train_time_row, text="到站:", font=(FONT_FAMILY, FONT_SIZE)).pack(side=tk.LEFT, padx=(0, 4))
+        self._arrival_entry = ttk.Entry(self._train_time_row, textvariable=self._arrival_var,
+                                         width=7, font=(FONT_FAMILY, FONT_SIZE),
+                                         justify=tk.CENTER)
+        self._arrival_entry.pack(side=tk.LEFT, padx=(0, 10))
+        # 实时状态标签
+        self._train_status_label = ttk.Label(self._train_time_row, text="",
+                                              font=(FONT_FAMILY, FONT_SIZE_SMALL))
+        self._train_status_label.pack(side=tk.LEFT, padx=(10, 0))
 
         # 身份选择行
-        identity_row = ttk.Frame(top_frame)
-        identity_row.pack(fill=tk.X, pady=(0, 6))
+        identity_row = ctk.CTkFrame(top_frame, fg_color="transparent")
+        identity_row.pack(fill=tk.X, pady=(0, 24))
         ttk.Label(identity_row, text="选择身份:", font=(FONT_FAMILY, FONT_SIZE)).pack(
             side=tk.LEFT, padx=(0, 8))
 
-        self._identity_frame = ttk.Frame(identity_row)
+        self._identity_frame = ctk.CTkFrame(identity_row, fg_color="transparent")
         self._identity_frame.pack(side=tk.LEFT, fill=tk.X, expand=True)
         for profile in self._profiles:
             ttk.Radiobutton(self._identity_frame,
@@ -1318,38 +1522,58 @@ class JourneyPlannerPanel(ttk.Frame):
                             variable=self._profile_var,
                             value=profile.id).pack(side=tk.LEFT, padx=(0, 10))
 
-        # 按钮行
-        button_row = ttk.Frame(top_frame)
-        button_row.pack(fill=tk.X, pady=(0, 3))
+        # 活动偏好行（勾选要包含的活动类型）
+        pref_row = ctk.CTkFrame(top_frame, fg_color="transparent")
+        pref_row.pack(fill=tk.X, pady=(0, 24))
+        ttk.Label(pref_row, text="活动偏好:", font=(FONT_FAMILY, FONT_SIZE)).pack(
+            side=tk.LEFT, padx=(0, 8))
+        # 排除类别：默认全选（空集合=不排除任何类别）
+        self._excluded_categories: dict[str, tk.BooleanVar] = {}
+        _CAT_OPTS = [("🎬电影", "entertainment"), ("📚课程", "learning"),
+                     ("🎧音频", "audio"), ("😴休息", "rest"),
+                     ("🧘健康", "health"), ("🍽饮食", "food"),
+                     ("✍创意", "creative"), ("💬社交", "social")]
+        for label, cat in _CAT_OPTS:
+            var = tk.BooleanVar(value=True)  # 默认勾选=包含
+            ttk.Checkbutton(pref_row, text=label, variable=var).pack(side=tk.LEFT, padx=(0, 6))
+            self._excluded_categories[cat] = var
 
-        self._generate_btn = ttk.Button(button_row, text="🎯 生成规划",
-                                        command=self._generate_plan)
+        # 按钮行
+        button_row = ctk.CTkFrame(top_frame, fg_color="transparent")
+        button_row.pack(fill=tk.X, pady=(0, 12))
+
+        self._generate_btn = RoundedButton(button_row, text="🎯 生成规划",
+                                            command=self._generate_plan, color="primary")
         self._generate_btn.pack(side=tk.LEFT, padx=(0, 6))
 
-        self._copy_btn = ttk.Button(button_row, text="📋 复制文本",
-                                    command=self._copy_to_clipboard, state=tk.DISABLED)
+        self._copy_btn = RoundedButton(button_row, text="📋 复制文本",
+                                        command=self._copy_to_clipboard, color="secondary")
         self._copy_btn.pack(side=tk.LEFT, padx=(0, 6))
+        self._copy_btn.config(state=tk.DISABLED)
 
-        self._export_btn = ttk.Button(button_row, text="📦 导出 JSON",
-                                      command=self._export_json, state=tk.DISABLED)
+        self._export_btn = RoundedButton(button_row, text="📦 导出 JSON",
+                                          command=self._export_json, color="secondary")
         self._export_btn.pack(side=tk.LEFT, padx=(0, 6))
+        self._export_btn.config(state=tk.DISABLED)
 
-        self._orientation_btn = ttk.Button(button_row, text="📌 横向",
-                                           command=self._toggle_orientation,
-                                           state=tk.DISABLED)
+        self._orientation_btn = RoundedButton(button_row, text="📌 横向",
+                                               command=self._toggle_orientation,
+                                               color="secondary")
         self._orientation_btn.pack(side=tk.LEFT, padx=(0, 6))
+        self._orientation_btn.config(state=tk.DISABLED)
 
-        self._reminder_btn = ttk.Button(button_row, text="💡 全程提醒",
-                                        command=self._show_reminder_dialog,
-                                        state=tk.DISABLED)
+        self._reminder_btn = RoundedButton(button_row, text="💡 全程提醒",
+                                            command=self._show_reminder_dialog,
+                                            color="secondary")
         self._reminder_btn.pack(side=tk.LEFT)
+        self._reminder_btn.config(state=tk.DISABLED)
 
         # 分隔线
-        ttk.Separator(self, orient=tk.HORIZONTAL).pack(fill=tk.X, padx=15, pady=(3, 0))
+        ttk.Separator(self, orient=tk.HORIZONTAL).pack(fill=tk.X, padx=15, pady=(12, 0))
 
         # ---- 时间轴 + 编辑面板区域 ----
-        main_display = ttk.Frame(self)
-        main_display.pack(fill=tk.BOTH, expand=True, padx=15, pady=(5, 0))
+        main_display = ctk.CTkFrame(self, fg_color="transparent")
+        main_display.pack(fill=tk.BOTH, expand=True, padx=15, pady=(20, 0))
 
         # Canvas 时间轴（全宽）
         self._canvas_frame = ttk.LabelFrame(main_display, text="⏱ 时间轴", padding=3)
@@ -1376,11 +1600,15 @@ class JourneyPlannerPanel(ttk.Frame):
 
         # Canvas 点击事件
         self._canvas.bind("<Button-1>", self._on_canvas_click)
+        self._canvas.bind("<B1-Motion>", self._on_canvas_drag)
+        self._canvas.bind("<ButtonRelease-1>", self._on_canvas_drop)
+        self._drag_card_index = -1
+        self._drag_start_y = 0
         self._canvas.bind("<MouseWheel>", self._on_canvas_scroll)
 
         # ---- 底部状态栏 ----
-        status_frame = ttk.Frame(self)
-        status_frame.pack(fill=tk.X, padx=15, pady=(3, 8))
+        status_frame = ctk.CTkFrame(self, fg_color="transparent")
+        status_frame.pack(fill=tk.X, padx=15, pady=(12, 32))
         self._status_text = ttk.Label(status_frame, text="",
                                        font=(FONT_FAMILY, FONT_SIZE_SMALL),
                                        foreground="#666666")
@@ -1392,75 +1620,78 @@ class JourneyPlannerPanel(ttk.Frame):
     def _build_edit_panel(self):
         """构建右侧编辑面板的内容（初始隐藏）"""
         # 面板内部用 scrollable frame 容纳所有控件
-        self._edit_inner = ttk.Frame(self._edit_panel)
+        self._edit_inner = ctk.CTkFrame(self._edit_panel, fg_color="transparent")
         self._edit_inner.pack(fill=tk.BOTH, expand=True)
 
         # 活动标题
         self._edit_title = ttk.Label(self._edit_inner, text="",
                                       font=(FONT_FAMILY, FONT_SIZE, "bold"))
-        self._edit_title.pack(anchor=tk.W, pady=(0, 8))
+        self._edit_title.pack(anchor=tk.W, pady=(0, 32))
 
         # ---- 电影搜索区 ----
-        self._movie_frame = ttk.Frame(self._edit_inner)
+        self._movie_frame = ctk.CTkFrame(self._edit_inner, fg_color="transparent")
         ttk.Label(self._movie_frame, text="🎬 电影名:",
                   font=(FONT_FAMILY, FONT_SIZE_SMALL)).pack(anchor=tk.W)
-        movie_search_row = ttk.Frame(self._movie_frame)
-        movie_search_row.pack(fill=tk.X, pady=(2, 0))
+        movie_search_row = ctk.CTkFrame(self._movie_frame, fg_color="transparent")
+        movie_search_row.pack(fill=tk.X, pady=(8, 0))
         self._movie_search_var = tk.StringVar()
         self._movie_search_entry = ttk.Entry(movie_search_row,
                                               textvariable=self._movie_search_var,
                                               font=(FONT_FAMILY, FONT_SIZE_SMALL))
         self._movie_search_entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
         self._movie_search_entry.bind("<KeyRelease>", self._on_movie_search_key)
-        ttk.Button(movie_search_row, text="搜索", width=5,
-                   command=self._search_movie).pack(side=tk.LEFT, padx=(4, 0))
+        RoundedButton(movie_search_row, text="搜索",
+                      command=self._search_movie, color="primary",
+                      padding=(10, 4)).pack(side=tk.LEFT, padx=(4, 0))
 
         self._movie_results = tk.Listbox(self._movie_frame, height=5,
                                           font=(FONT_FAMILY, 8),
                                           selectmode=tk.SINGLE, activestyle="none")
-        self._movie_results.pack(fill=tk.X, pady=(2, 0))
+        self._movie_results.pack(fill=tk.X, pady=(8, 0))
         self._movie_results.bind("<ButtonRelease-1>", self._on_movie_select)
 
         # ---- 课程搜索区 ----
-        self._course_frame = ttk.Frame(self._edit_inner)
+        self._course_frame = ctk.CTkFrame(self._edit_inner, fg_color="transparent")
         ttk.Label(self._course_frame, text="📚 搜索课程/学科:",
                   font=(FONT_FAMILY, FONT_SIZE_SMALL)).pack(anchor=tk.W)
-        course_search_row = ttk.Frame(self._course_frame)
-        course_search_row.pack(fill=tk.X, pady=(2, 0))
+        course_search_row = ctk.CTkFrame(self._course_frame, fg_color="transparent")
+        course_search_row.pack(fill=tk.X, pady=(8, 0))
         self._course_search_var = tk.StringVar()
         self._course_search_entry = ttk.Entry(course_search_row,
                                                textvariable=self._course_search_var,
                                                font=(FONT_FAMILY, FONT_SIZE_SMALL))
         self._course_search_entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
         self._course_search_entry.bind("<KeyRelease>", self._on_course_search_key)
-        ttk.Button(course_search_row, text="搜索", width=5,
-                   command=self._search_course).pack(side=tk.LEFT, padx=(4, 0))
+        RoundedButton(course_search_row, text="搜索",
+                      command=self._search_course, color="primary",
+                      padding=(10, 4)).pack(side=tk.LEFT, padx=(4, 0))
 
         self._course_results = tk.Listbox(self._course_frame, height=5,
                                            font=(FONT_FAMILY, 8),
                                            selectmode=tk.SINGLE, activestyle="none")
-        self._course_results.pack(fill=tk.X, pady=(2, 0))
+        self._course_results.pack(fill=tk.X, pady=(8, 0))
         self._course_results.bind("<ButtonRelease-1>", self._on_course_select)
 
         # ---- 时长编辑（通用） ----
-        self._duration_frame = ttk.Frame(self._edit_inner)
+        self._duration_frame = ctk.CTkFrame(self._edit_inner, fg_color="transparent")
         ttk.Label(self._duration_frame, text="⏱ 时长 (分钟):",
                   font=(FONT_FAMILY, FONT_SIZE_SMALL)).pack(side=tk.LEFT)
         self._edit_duration_var = tk.IntVar(value=0)
         ttk.Spinbox(self._duration_frame, from_=1, to=600, increment=5,
                     textvariable=self._edit_duration_var, width=6,
                     font=(FONT_FAMILY, FONT_SIZE_SMALL)).pack(side=tk.LEFT, padx=(5, 0))
-        ttk.Button(self._duration_frame, text="更新",
-                   command=self._update_activity_duration).pack(side=tk.LEFT, padx=(5, 0))
+        RoundedButton(self._duration_frame, text="更新",
+                      command=self._update_activity_duration, color="primary",
+                      padding=(10, 4)).pack(side=tk.LEFT, padx=(5, 0))
 
         # ---- 缓冲时间 ----
-        self._buffer_frame = ttk.Frame(self._edit_inner)
+        self._buffer_frame = ctk.CTkFrame(self._edit_inner, fg_color="transparent")
         self._buffer_label = ttk.Label(self._buffer_frame, text="🕐 缓冲: ±5分钟",
                                         font=(FONT_FAMILY, FONT_SIZE_SMALL),
                                         foreground="#999999")
 
         # ---- 完成标记 ----
-        self._completed_frame = ttk.Frame(self._edit_inner)
+        self._completed_frame = ctk.CTkFrame(self._edit_inner, fg_color="transparent")
         self._completed_var = tk.BooleanVar(value=False)
         self._completed_cb = ttk.Checkbutton(self._completed_frame, text="☑ 已完成",
                                               variable=self._completed_var,
@@ -1468,7 +1699,7 @@ class JourneyPlannerPanel(ttk.Frame):
         self._completed_cb.pack(anchor=tk.W)
 
         # 实际用时（勾选完成后显示）
-        self._actual_frame = ttk.Frame(self._edit_inner)
+        self._actual_frame = ctk.CTkFrame(self._edit_inner, fg_color="transparent")
         ttk.Label(self._actual_frame, text="实际用时 (分钟):",
                   font=(FONT_FAMILY, FONT_SIZE_SMALL)).pack(side=tk.LEFT)
         self._actual_duration_var = tk.IntVar(value=0)
@@ -1476,19 +1707,27 @@ class JourneyPlannerPanel(ttk.Frame):
                     textvariable=self._actual_duration_var, width=6,
                     font=(FONT_FAMILY, FONT_SIZE_SMALL)).pack(side=tk.LEFT, padx=(5, 0))
 
+        # ---- 移动按钮（调整顺序） ----
+        move_frame = ctk.CTkFrame(self._edit_inner, fg_color="transparent")
+        RoundedButton(move_frame, text="⬆ 上移", command=self._move_activity_up,
+                      color="secondary", padding=(8, 4)).pack(side=tk.LEFT, padx=(0, 4))
+        RoundedButton(move_frame, text="⬇ 下移", command=self._move_activity_down,
+                      color="secondary", padding=(8, 4)).pack(side=tk.LEFT)
+        move_frame.pack(pady=(24, 0))
+
         # ---- 重排按钮 ----
-        self._reschedule_frame = ttk.Frame(self._edit_inner)
-        self._reschedule_btn = ttk.Button(self._reschedule_frame, text="🔄 从当前位置重排后续",
-                                           command=self._do_reschedule)
+        self._reschedule_frame = ctk.CTkFrame(self._edit_inner, fg_color="transparent")
+        self._reschedule_btn = RoundedButton(self._reschedule_frame, text="🔄 从当前位置重排后续",
+                                              command=self._do_reschedule, color="primary")
         self._reschedule_btn.pack(fill=tk.X)
         self._reschedule_warning = ttk.Label(self._reschedule_frame, text="",
                                               font=(FONT_FAMILY, FONT_SIZE_SMALL),
                                               foreground="#e65100")
 
         # ---- 关闭按钮 ----
-        self._close_edit_btn = ttk.Button(self._edit_inner, text="✕ 关闭编辑面板",
-                                           command=self._hide_edit_panel)
-        self._close_edit_btn.pack(pady=(10, 0))
+        self._close_edit_btn = RoundedButton(self._edit_inner, text="✕ 关闭编辑面板",
+                                              command=self._hide_edit_panel, color="secondary")
+        self._close_edit_btn.pack(pady=(40, 0))
 
     # ================================================================
     # 编辑面板切换
@@ -1533,7 +1772,19 @@ class JourneyPlannerPanel(ttk.Frame):
             messagebox.showwarning("提示", "请选择身份")
             return
 
-        self._current_plan = JourneyPlanner.generate(total, profile)
+        # 优先读取可编辑输入框中的时间
+        dep_t = self._departure_var.get().strip() or self._departure_time
+        arr_t = self._arrival_var.get().strip() or self._arrival_time
+        self._departure_time = dep_t
+        self._arrival_time = arr_t
+        # 收集被排除的活动类别
+        excluded = {cat for cat, var in self._excluded_categories.items()
+                    if not var.get()}
+        self._current_plan = JourneyPlanner.generate(
+            total, profile,
+            departure_time=dep_t,
+            arrival_time=arr_t,
+            excluded_categories=excluded)
         self._selected_activity_index = -1
         self._hide_edit_panel()
         self._draw_timeline()
@@ -1573,13 +1824,23 @@ class JourneyPlannerPanel(ttk.Frame):
         dialog.transient(self.winfo_toplevel())
         dialog.resizable(False, False)
 
+        # 居中显示
+        dialog.update_idletasks()
+        sw = dialog.winfo_screenwidth()
+        sh = dialog.winfo_screenheight()
+        w = dialog.winfo_width()
+        h = dialog.winfo_height()
+        x = (sw - w) // 2
+        y = (sh - h) // 2
+        dialog.geometry(f"+{x}+{y}")
+
         # 标题
-        ttk.Label(dialog, text=f"💡 {plan.profile_icon} {plan.profile_name} · 全程提醒",
-                  font=(FONT_FAMILY, FONT_SIZE_TITLE, "bold")).pack(pady=(15, 10))
+        ttk.Label(dialog, text="💡 全程提醒",
+                  font=(FONT_FAMILY, FONT_SIZE_TITLE, "bold")).pack(pady=(15, 20))
 
         # 提醒列表
-        text_frame = ttk.Frame(dialog)
-        text_frame.pack(fill=tk.BOTH, expand=True, padx=20, pady=(0, 10))
+        text_frame = ctk.CTkFrame(dialog, fg_color="transparent")
+        text_frame.pack(fill=tk.BOTH, expand=True, padx=20, pady=(0, 20))
 
         reminder_text = scrolledtext.ScrolledText(text_frame, font=(FONT_FAMILY, FONT_SIZE),
                                                    wrap=tk.WORD, height=10)
@@ -1589,15 +1850,15 @@ class JourneyPlannerPanel(ttk.Frame):
         reminder_text.configure(state=tk.DISABLED)
 
         # 不再弹出复选框
-        bottom_frame = ttk.Frame(dialog)
-        bottom_frame.pack(fill=tk.X, padx=20, pady=(0, 10))
+        bottom_frame = ctk.CTkFrame(dialog, fg_color="transparent")
+        bottom_frame.pack(fill=tk.X, padx=20, pady=(0, 20))
 
         self._dont_show_var = tk.BooleanVar(
             value=self._config.journey_reminder_dont_show if self._config else False)
         ttk.Checkbutton(bottom_frame, text="不再自动弹出（可随时点击「💡 全程提醒」按钮查看）",
                         variable=self._dont_show_var).pack(side=tk.LEFT)
 
-        ttk.Button(bottom_frame, text="关闭",
+        RoundedButton(bottom_frame, text="关闭",
                    command=lambda: self._close_reminder_dialog(dialog)).pack(side=tk.RIGHT)
 
     def _close_reminder_dialog(self, dialog):
@@ -1632,6 +1893,14 @@ class JourneyPlannerPanel(ttk.Frame):
         self._canvas.delete("all")
         is_horizontal = self._orientation.get() == "horizontal"
 
+        # 更新时间轴标题（有列车时刻则显示）
+        if plan.departure_time and plan.arrival_time:
+            self._canvas_frame.config(
+                text=f"⏱ 时间轴 — 🚂 {plan.departure_time} → {plan.arrival_time}"
+            )
+        else:
+            self._canvas_frame.config(text="⏱ 时间轴")
+
         if is_horizontal:
             self._draw_horizontal_timeline(plan)
         else:
@@ -1641,30 +1910,32 @@ class JourneyPlannerPanel(ttk.Frame):
         total = plan.total_duration_minutes
         completed = plan.completed_minutes()
         remaining = total - plan.current_progress_minute()
-        self._status_text.config(
-            text=f"总时长: {format_minutes(total)}  |  已完成: {format_minutes(completed)}  |  剩余: {format_minutes(max(0, remaining))}"
-        )
+        status = f"总时长: {format_minutes(total)}  |  已完成: {format_minutes(completed)}  |  剩余: {format_minutes(max(0, remaining))}"
+        if plan.departure_time and plan.arrival_time:
+            status = f"🚂 {plan.departure_time} → {plan.arrival_time}  |  " + status
+        self._status_text.config(text=status)
+        self._update_train_status()
 
     def _draw_vertical_timeline(self, plan: JourneyPlan):
         """竖向时间轴：卡片从上到下堆叠"""
-        cw = max(self._canvas.winfo_width(), 500)
-        left_margin = 60
-        card_left = left_margin + 5
-        bar_left = left_margin - 3
-        card_width = cw - left_margin - 50
-        row_height = 52
-        row_gap = 3
-        y_start = 10
-        font_title = (FONT_FAMILY, FONT_SIZE_SMALL, "bold")
-        font_time = (FONT_FAMILY, 8)
-        font_sub = (FONT_FAMILY, 8)
+        cw = max(self._canvas.winfo_width(), 800)
+        left_margin = 160
+        card_left = left_margin + 10
+        bar_left = left_margin - 6
+        card_width = cw - left_margin - 120
+        row_height = 156
+        row_gap = 9
+        y_start = 20
+        font_title = (FONT_FAMILY, FONT_SIZE, "bold")
+        font_time = (FONT_FAMILY, FONT_SIZE_SMALL)
+        font_sub = (FONT_FAMILY, FONT_SIZE_SMALL)
 
         current_time = 0
         for i, act in enumerate(plan.activities):
             start_min = current_time
             end_min = current_time + act.duration_minutes
-            start_str = f"{start_min // 60:02d}:{start_min % 60:02d}"
-            end_str = f"{end_min // 60:02d}:{end_min % 60:02d}"
+            start_str = minutes_to_clock(start_min, plan.departure_time)
+            end_str = minutes_to_clock(end_min, plan.departure_time)
 
             y_top = y_start + i * (row_height + row_gap)
             card_height = row_height
@@ -1688,17 +1959,17 @@ class JourneyPlannerPanel(ttk.Frame):
 
             # 时间标签
             self._canvas.create_text(
-                left_margin - 8, y_top + card_height // 2,
+                left_margin - 16, y_top + card_height // 2,
                 text=start_str, font=font_time, fill="#666666",
                 anchor=tk.E, tags=(f"card_{i}", "timeline")
             )
 
             # 活动名称
             title_text = f"{act.icon} {act.name}"
-            if len(title_text) > 35:
-                title_text = title_text[:33] + "…"
+            if len(title_text) > 20:
+                title_text = title_text[:18] + "…"
             self._canvas.create_text(
-                card_left + 12, y_top + 10,
+                card_left + 24, y_top + 30,
                 text=title_text, font=font_title, fill="#333333",
                 anchor=tk.W, tags=(f"card_{i}", "timeline")
             )
@@ -1714,17 +1985,17 @@ class JourneyPlannerPanel(ttk.Frame):
                     status += f" (实际{act.actual_duration}分钟)"
             subtitle = "  |  ".join(parts) + status
             self._canvas.create_text(
-                card_left + 12, y_top + 28,
+                card_left + 24, y_top + 84,
                 text=subtitle, font=font_sub, fill="#777777",
                 anchor=tk.W, tags=(f"card_{i}", "timeline")
             )
 
             # 描述
             desc = act.description
-            if len(desc) > 45:
-                desc = desc[:43] + "…"
+            if len(desc) > 25:
+                desc = desc[:23] + "…"
             self._canvas.create_text(
-                card_left + 12, y_top + 42,
+                card_left + 24, y_top + 126,
                 text=desc, font=font_time, fill="#999999",
                 anchor=tk.W, tags=(f"card_{i}", "timeline")
             )
@@ -1742,37 +2013,41 @@ class JourneyPlannerPanel(ttk.Frame):
         if total_dur <= 0:
             return
 
-        ch = max(self._canvas.winfo_height(), 300)
-        top_margin = 20
+        ch = max(self._canvas.winfo_height(), 500)
+        top_margin = 40
         bar_top = top_margin
-        bar_height = 24
-        card_top = bar_top + bar_height + 12
-        card_height = 100
-        label_height = 20
-        right_pad = 40
-        min_card_width = 60
+        bar_height = 72
+        card_top = bar_top + bar_height + 24
+        card_height = 300
+        label_height = 60
+        right_pad = 80
+        min_card_width = 180
 
         # 可用总宽度
         available_width = max(total_dur * 4, self._canvas.winfo_width() or 800)
-        total_w = available_width + 60 + right_pad
+        total_w = available_width + timeline_line_x + right_pad
 
         # 时间刻度
-        self._canvas.create_rectangle(60, bar_top, 60 + available_width, bar_top + bar_height,
+        timeline_font = (FONT_FAMILY, FONT_SIZE_SMALL)
+        timeline_font_bold = (FONT_FAMILY, FONT_SIZE, "bold")
+        timeline_line_x = 120
+        self._canvas.create_rectangle(timeline_line_x, bar_top,
+                                       timeline_line_x + available_width, bar_top + bar_height,
                                        fill="#ECEFF1", outline="#cfd8dc", tags=("timeline",))
         # 每小时刻度线
         for h in range(0, total_dur + 1, 60):
-            x = 60 + (h / total_dur) * available_width
-            self._canvas.create_line(x, bar_top, x, bar_top + bar_height,
+            px = timeline_line_x + (h / total_dur) * available_width
+            self._canvas.create_line(px, bar_top, px, bar_top + bar_height,
                                      fill="#90a4ae", tags=("timeline",))
-            self._canvas.create_text(x, bar_top - 8,
-                                     text=f"{h // 60:02d}:{h % 60:02d}",
-                                     font=(FONT_FAMILY, 7), fill="#546e7a",
+            self._canvas.create_text(px, bar_top - 24,
+                                     text=minutes_to_clock(h, plan.departure_time),
+                                     font=timeline_font, fill="#546e7a",
                                      anchor=tk.S, tags=("timeline",))
 
         current_time = 0
         for i, act in enumerate(plan.activities):
             w = max((act.duration_minutes / total_dur) * available_width, min_card_width)
-            x = 60 + (current_time / total_dur) * available_width
+            px = timeline_line_x + (current_time / total_dur) * available_width
             y = card_top
 
             outline_color = "#4caf50" if act.completed else "#bdbdbd"
@@ -1780,18 +2055,18 @@ class JourneyPlannerPanel(ttk.Frame):
 
             # 卡片
             self._canvas.create_rectangle(
-                x, y, x + w, y + card_height,
+                px, y, px + w, y + card_height,
                 fill=act.color, outline=outline_color, width=outline_width,
                 tags=(f"card_{i}", "timeline")
             )
 
             # 活动名
             title = f"{act.icon} {act.name}"
-            if len(title) > 20:
-                title = title[:18] + "…"
+            if len(title) > 10:
+                title = title[:8] + "…"
             self._canvas.create_text(
-                x + 6, y + 8,
-                text=title, font=(FONT_FAMILY, 8, "bold"), fill="#333333",
+                px + 18, y + 24,
+                text=title, font=timeline_font_bold, fill="#333333",
                 anchor=tk.W, tags=(f"card_{i}", "timeline")
             )
 
@@ -1802,32 +2077,32 @@ class JourneyPlannerPanel(ttk.Frame):
             if act.completed:
                 dur_text += " ✅"
             self._canvas.create_text(
-                x + 6, y + 26,
-                text=dur_text, font=(FONT_FAMILY, 7), fill="#777777",
+                px + 18, y + 78,
+                text=dur_text, font=timeline_font, fill="#777777",
                 anchor=tk.W, tags=(f"card_{i}", "timeline")
             )
 
             # 描述截断
             desc = act.description
-            if len(desc) > 25:
-                desc = desc[:23] + "…"
+            if len(desc) > 12:
+                desc = desc[:10] + "…"
             self._canvas.create_text(
-                x + 6, y + 42,
-                text=desc, font=(FONT_FAMILY, 7), fill="#999999",
+                px + 18, y + 126,
+                text=desc, font=timeline_font, fill="#999999",
                 anchor=tk.W, tags=(f"card_{i}", "timeline")
             )
 
             # 开始时间标签
-            start_str = f"{current_time // 60:02d}:{current_time % 60:02d}"
+            start_str = minutes_to_clock(current_time, plan.departure_time)
             self._canvas.create_text(
-                x + w // 2, y + card_height + 10,
-                text=start_str, font=(FONT_FAMILY, 7), fill="#888888",
+                px + w // 2, y + card_height + 30,
+                text=start_str, font=timeline_font, fill="#888888",
                 anchor=tk.N, tags=(f"card_{i}", "timeline")
             )
 
             current_time += act.duration_minutes
 
-        total_height = card_top + card_height + label_height + 20
+        total_height = card_top + card_height + label_height + 40
         self._canvas.configure(scrollregion=(0, 0, total_w, max(ch, total_height)))
         self._canvas_v_scrollbar.grid_remove()
         self._canvas_h_scrollbar.grid()
@@ -1837,12 +2112,11 @@ class JourneyPlannerPanel(ttk.Frame):
     # ================================================================
 
     def _on_canvas_click(self, event):
-        """点击 Canvas 上的卡片"""
+        """点击 Canvas 上的卡片（记录拖拽起始位置）"""
         plan = self._current_plan
         if plan is None:
             return
 
-        # 找到被点击的卡片 tag
         cx = self._canvas.canvasx(event.x)
         cy = self._canvas.canvasy(event.y)
         overlapping = self._canvas.find_overlapping(cx - 1, cy - 1, cx + 1, cy + 1)
@@ -1853,7 +2127,53 @@ class JourneyPlannerPanel(ttk.Frame):
                 if tag.startswith("card_") and tag != "timeline":
                     idx = int(tag.split("_")[1])
                     self._select_activity(idx)
+                    self._drag_card_index = idx
+                    self._drag_start_y = cy
                     return
+
+    def _on_canvas_drag(self, event):
+        """拖拽卡片（视觉反馈）"""
+        if self._drag_card_index < 0:
+            return
+        cy = self._canvas.canvasy(event.y)
+        dy = cy - self._drag_start_y
+        if abs(dy) < 5:
+            return  # 阈值：防止误触
+        # 移动被拖拽卡片的所有元素
+        tag = f"card_{self._drag_card_index}"
+        for item_id in self._canvas.find_withtag(tag):
+            self._canvas.move(item_id, 0, dy)
+        self._drag_start_y = cy
+
+    def _on_canvas_drop(self, event):
+        """释放卡片：判断目标位置并交换"""
+        plan = self._current_plan
+        if plan is None or self._drag_card_index < 0:
+            self._drag_card_index = -1
+            return
+
+        src = self._drag_card_index
+        self._drag_card_index = -1
+
+        # 判断释放位置落在哪个卡片上
+        cy = self._canvas.canvasy(event.y)
+        row_height = 156 + 9  # row_height + row_gap from _draw_vertical_timeline
+        y_start = 20
+        target = int((cy - y_start) // row_height)
+        target = max(0, min(target, len(plan.activities) - 1))
+
+        if target != src and 0 <= target < len(plan.activities):
+            # 不允许移动固定活动
+            if plan.activities[src].activity_type in ("settle", "disembark"):
+                self._draw_timeline()
+                return
+            if plan.activities[target].activity_type in ("settle", "disembark"):
+                self._draw_timeline()
+                return
+            # 交换两个活动
+            plan.activities[src], plan.activities[target] = plan.activities[target], plan.activities[src]
+
+        self._draw_timeline()
 
     def _select_activity(self, index: int):
         """选中活动卡片，显示编辑面板"""
@@ -1882,6 +2202,37 @@ class JourneyPlannerPanel(ttk.Frame):
         if not self._edit_panel_visible:
             self._edit_panel.pack(side=tk.RIGHT, fill=tk.Y, padx=(8, 0), ipadx=5)
             self._edit_panel_visible = True
+
+    def _move_activity_up(self):
+        """将选中活动上移一位（与上一个活动交换）"""
+        idx = self._selected_activity_index
+        plan = self._current_plan
+        if plan is None or idx <= 0 or idx >= len(plan.activities):
+            return
+        # 不允许移动 head_tail 类型的固定活动
+        if plan.activities[idx].activity_type in ("settle", "disembark"):
+            return
+        if plan.activities[idx - 1].activity_type in ("settle", "disembark"):
+            return
+        plan.activities[idx], plan.activities[idx - 1] = plan.activities[idx - 1], plan.activities[idx]
+        self._selected_activity_index = idx - 1
+        self._draw_timeline()
+        self._populate_edit_panel(plan.activities[idx - 1])
+
+    def _move_activity_down(self):
+        """将选中活动下移一位（与下一个活动交换）"""
+        idx = self._selected_activity_index
+        plan = self._current_plan
+        if plan is None or idx < 0 or idx >= len(plan.activities) - 1:
+            return
+        if plan.activities[idx].activity_type in ("settle", "disembark"):
+            return
+        if plan.activities[idx + 1].activity_type in ("settle", "disembark"):
+            return
+        plan.activities[idx], plan.activities[idx + 1] = plan.activities[idx + 1], plan.activities[idx]
+        self._selected_activity_index = idx + 1
+        self._draw_timeline()
+        self._populate_edit_panel(plan.activities[idx + 1])
 
     def _hide_edit_panel(self):
         """隐藏编辑面板"""
@@ -2119,13 +2470,28 @@ class JourneyPlannerPanel(ttk.Frame):
             act.actual_duration = self._actual_duration_var.get()
 
         # 计算已用时间
-        elapsed = 0
-        for i in range(idx + 1):
-            a = plan.activities[i]
-            if a.completed:
-                elapsed += a.actual_duration if a.actual_duration > 0 else a.duration_minutes
-            else:
-                elapsed += a.duration_minutes
+        if plan.departure_time:
+            # 用真实当前时间计算从发车到现在的位置
+            try:
+                dep_parts = plan.departure_time.strip().split(":")
+                dep_h, dep_m = int(dep_parts[0]), int(dep_parts[1])
+                dep_total = dep_h * 60 + dep_m
+                now = datetime.now()
+                now_total = now.hour * 60 + now.minute
+                elapsed = now_total - dep_total
+                # 边界处理
+                elapsed = max(0, min(elapsed, plan.total_duration_minutes))
+            except (ValueError, IndexError):
+                elapsed = plan.current_progress_minute()
+        else:
+            # 无出发时间 — 累加已完成活动时长
+            elapsed = 0
+            for i in range(idx + 1):
+                a = plan.activities[i]
+                if a.completed:
+                    elapsed += a.actual_duration if a.actual_duration > 0 else a.duration_minutes
+                else:
+                    elapsed += a.duration_minutes
 
         new_plan = JourneyPlanner.reschedule_from(plan, idx + 1, elapsed)
         if new_plan:
@@ -2181,6 +2547,77 @@ class JourneyPlannerPanel(ttk.Frame):
         self._hours_var.set(hours)
         self._minutes_var.set(minutes)
 
+    def set_train_info(self, departure_time: str, arrival_time: str,
+                        departure_date: str = ""):
+        """外部调用：存储列车发车/到站时刻并显示可编辑输入行"""
+        self._departure_time = departure_time
+        self._arrival_time = arrival_time
+        self._departure_date = departure_date
+        self._departure_var.set(departure_time)
+        self._arrival_var.set(arrival_time)
+        if departure_time or arrival_time:
+            self._train_time_row.pack(fill=tk.X, pady=(0, 6))
+        self._update_train_status()
+
+    def _update_train_status(self):
+        """更新列车实时状态标签（含日期感知：未发车 / 行进中 / 已到站）"""
+        dep = self._departure_var.get().strip() or self._departure_time
+        arr = self._arrival_var.get().strip() or self._arrival_time
+        if not dep:
+            self._train_status_label.config(text="")
+            return
+        try:
+            parts = dep.split(":")
+            dep_h, dep_m = int(parts[0]), int(parts[1])
+            arr_total = None
+            if arr:
+                ap = arr.split(":")
+                arr_total = int(ap[0]) * 60 + int(ap[1])
+
+            now = datetime.now()
+
+            # 带日期的发车/到站 datetime
+            date_str = self._departure_date or now.strftime("%Y-%m-%d")
+            dep_dt = datetime.strptime(f"{date_str} {dep_h:02d}:{dep_m:02d}:00",
+                                        "%Y-%m-%d %H:%M:%S")
+            arr_dt = None
+            if arr_total is not None:
+                # 到站可能跨天
+                arr_dt = dep_dt + timedelta(minutes=arr_total - (dep_h * 60 + dep_m))
+                if arr_dt < dep_dt:
+                    arr_dt += timedelta(days=1)
+
+            if now < dep_dt:
+                # 未发车
+                diff = dep_dt - now
+                days = diff.days
+                hours = diff.seconds // 3600
+                minutes = (diff.seconds % 3600) // 60
+                if days > 0:
+                    status = f"⏳ 距发车还有 {days}天{hours}时{minutes}分"
+                elif hours > 0:
+                    status = f"⏳ 距发车还有 {hours}时{minutes}分"
+                else:
+                    status = f"⏳ 距发车还有 {minutes}分"
+                self._train_status_label.config(text=status, foreground="#e65100")
+            elif arr_dt and now > arr_dt:
+                # 已到站
+                self._train_status_label.config(text="🏁 已到站", foreground="#2e7d32")
+            elif arr_dt:
+                # 行进中
+                diff = arr_dt - now
+                hours = diff.seconds // 3600
+                minutes = (diff.seconds % 3600) // 60
+                if hours > 0:
+                    status = f"🚄 行进中 · 距到站 {hours}时{minutes}分"
+                else:
+                    status = f"🚄 行进中 · 距到站 {minutes}分"
+                self._train_status_label.config(text=status, foreground="#1565C0")
+            else:
+                self._train_status_label.config(text="🚄 行进中", foreground="#1565C0")
+        except (ValueError, IndexError):
+            self._train_status_label.config(text="")
+
     def get_total_minutes(self) -> int:
         """获取当前输入的时长（分钟）"""
         return self._hours_var.get() * 60 + self._minutes_var.get()
@@ -2204,10 +2641,15 @@ class MainWindow:
         self._api = api
         self._engine = monitor_engine
         self._event_queue = event_queue
+        self._query_date = datetime.now().strftime("%Y-%m-%d")  # 默认今天
 
-        self._root = tk.Tk()
+        self._root = ctk.CTk()
         self._root.title("🚄 12306 火车出行助手")
         self._root.geometry(config.window_geometry)
+
+        # CTk 外观 — 深色根背景让透明间隙中的图像色调不突兀
+        ctk.set_appearance_mode("light")
+        ctk.set_default_color_theme("blue")
 
         # 设置图标（如果有的话）
         try:
@@ -2239,16 +2681,23 @@ class MainWindow:
         self._root.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _setup_style(self):
-        """配置ttk样式"""
+        """配置 ttk 样式（供内部 Treeview/Combobox 等组件）"""
         style = ttk.Style()
         style.theme_use("clam")
 
-        # 设置全局字体
-        style.configure(".", font=(FONT_FAMILY, FONT_SIZE))
+        # 用更淡的背景色让 CTk 透明框架下的 ttk 组件不那么突兀
+        style.configure("TFrame", background="#f2f4f6")
+        style.configure("TLabel", background="#f2f4f6", font=(FONT_FAMILY, FONT_SIZE))
+        style.configure("TCheckbutton", background="#f2f4f6", font=(FONT_FAMILY, FONT_SIZE))
+        style.configure("TNotebook", background="#e8ecf0", borderwidth=0)
+        style.configure("TNotebook.Tab", background="#d8dce0", font=(FONT_FAMILY, FONT_SIZE), padding=(12, 4))
+        style.map("TNotebook.Tab", background=[("selected", "#f2f4f6")])
+        tv_font = (FONT_FAMILY, FONT_SIZE)
+        style.configure("Treeview", background="#ffffff", fieldbackground="#ffffff",
+                        font=tv_font, rowheight=FONT_SIZE * 2 + 10)
+        style.configure("Treeview.Heading", font=(FONT_FAMILY, FONT_SIZE, "bold"))
         style.configure("TButton", font=(FONT_FAMILY, FONT_SIZE))
-        style.configure("TLabel", font=(FONT_FAMILY, FONT_SIZE))
-        style.configure("TCheckbutton", font=(FONT_FAMILY, FONT_SIZE))
-        style.configure("TNotebook.Tab", font=(FONT_FAMILY, FONT_SIZE))
+        style.configure(".", font=(FONT_FAMILY, FONT_SIZE))
 
         # Treeview 样式 — 确保 tag 背景色能正常渲染整行
         style.configure("Treeview",
@@ -2264,64 +2713,72 @@ class MainWindow:
         )
 
     def _create_widgets(self):
-        """创建所有界面组件"""
-        # 标签页
-        self._notebook = ttk.Notebook(self._root)
-        self._notebook.pack(fill=tk.BOTH, expand=True)
+        """创建所有界面组件 — 用 CTkTabview 替代 ttk.Notebook"""
+        # CTkTabview 标签页控件
+        self._tabview = ctk.CTkTabview(
+            self._root, fg_color="transparent",
+            segmented_button_font=ctk.CTkFont(family=FONT_FAMILY, size=28, weight="bold"))
+        self._tabview.pack(fill=tk.BOTH, expand=True, padx=4, pady=(4, 0))
 
-        # 查询标签页
-        self._query_tab = ttk.Frame(self._notebook)
-        self._notebook.add(self._query_tab, text="  车票查询  ")
+        # 添加四个标签页
+        self._tabview.add("车票查询")
+        self._tabview.add("监控任务")
+        self._tabview.add("旅途规划")
+        self._tabview.add("设置")
 
+        # 查询标签页 — 透明容器 + 透明 wrapper 露出背景图边框
+        self._query_tab = self._tabview.tab("车票查询")
+        self._query_tab.configure(fg_color="transparent")
+
+        qwrap1 = ctk.CTkFrame(self._query_tab, fg_color="transparent")
+        qwrap1.pack(fill=tk.X, padx=8, pady=(8, 4))
         self._query_panel = QueryPanel(
-            self._query_tab,
-            api=self._api,
-            on_query=self._on_query,
-        )
+            qwrap1, api=self._api, on_query=self._on_query)
         self._query_panel.pack(fill=tk.X)
 
+        qwrap2 = ctk.CTkFrame(self._query_tab, fg_color="transparent")
+        qwrap2.pack(fill=tk.BOTH, expand=True, padx=8, pady=(4, 8))
         self._result_panel = ResultPanel(
-            self._query_tab,
-            on_add_monitor=self._on_add_monitor,
-            on_plan_journey=self._on_plan_journey_from_result,
-        )
+            qwrap2, on_add_monitor=self._on_add_monitor,
+            on_plan_journey=self._on_plan_journey_from_result)
         self._result_panel.pack(fill=tk.BOTH, expand=True)
 
-        # 监控标签页
-        self._monitor_tab = ttk.Frame(self._notebook)
-        self._notebook.add(self._monitor_tab, text="  监控任务  ")
+        # 监控标签页 — 透明 wrapper
+        self._monitor_tab = self._tabview.tab("监控任务")
+        self._monitor_tab.configure(fg_color="transparent")
 
+        mwrap = ctk.CTkFrame(self._monitor_tab, fg_color="transparent")
+        mwrap.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
         self._monitor_panel = MonitorPanel(
-            self._monitor_tab,
-            monitor_engine=self._engine,
-            config=self._config,
-        )
+            mwrap, monitor_engine=self._engine, config=self._config)
         self._monitor_panel.pack(fill=tk.BOTH, expand=True)
 
-        # 旅途规划标签页
-        self._journey_tab = ttk.Frame(self._notebook)
-        self._notebook.add(self._journey_tab, text="  旅途规划  ")
+        # 旅途规划标签页 — 透明 wrapper
+        self._journey_tab = self._tabview.tab("旅途规划")
+        self._journey_tab.configure(fg_color="transparent")
 
+        jwrap = ctk.CTkFrame(self._journey_tab, fg_color="transparent")
+        jwrap.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
         self._journey_panel = JourneyPlannerPanel(
-            self._journey_tab,
-            config=self._config,
-            on_switch_to_query=lambda: self._notebook.select(self._query_tab),
-        )
+            jwrap, config=self._config,
+            on_switch_to_query=lambda: self._tabview.set("车票查询"))
         self._journey_panel.pack(fill=tk.BOTH, expand=True)
 
-        # 设置标签页
-        self._settings_tab = ttk.Frame(self._notebook)
-        self._notebook.add(self._settings_tab, text="  设置  ")
+        # 设置标签页 — 透明 wrapper
+        self._settings_tab = self._tabview.tab("设置")
+        self._settings_tab.configure(fg_color="transparent")
 
+        swrap = ctk.CTkFrame(self._settings_tab, fg_color="transparent")
+        swrap.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
         self._settings_panel = SettingsPanel(
-            self._settings_tab,
+            swrap,
             config=self._config,
             api=self._api,
             on_config_change=self._on_config_change,
         )
         self._settings_panel.pack(fill=tk.BOTH, expand=True)
 
-        # 状态栏
+        # 状态栏 — 直接 pack 到 root
         self._status_bar = ttk.Frame(self._root, relief=tk.SUNKEN)
         self._status_bar.pack(fill=tk.X, side=tk.BOTTOM)
 
@@ -2379,6 +2836,7 @@ class MainWindow:
 
     def _on_query(self, from_code: str, to_code: str, date: str):
         """处理查询请求"""
+        self._query_date = date  # 记录查询日期供旅途规划使用
         self._set_status("查询中...")
 
         # 在后台线程中执行查询，避免阻塞GUI
@@ -2423,11 +2881,12 @@ class MainWindow:
             self._engine.start()
 
         # 切换到监控标签页
-        self._notebook.select(self._monitor_tab)
+        self._tabview.set("监控任务")
 
         self._set_status(f"已添加监控: {', '.join(train_nos)}")
 
-    def _on_plan_journey_from_result(self, duration_str: str, train_no: str):
+    def _on_plan_journey_from_result(self, duration_str: str, train_no: str,
+                                      start_time: str = "", arrive_time: str = ""):
         """
         从查询结果右键菜单触发的旅途规划
         解析 duration_str (如 "8小时30分") 并跳转到旅途规划标签页
@@ -2435,10 +2894,14 @@ class MainWindow:
         Args:
             duration_str: 历时字符串
             train_no: 车次号
+            start_time: 发车时刻 "08:30"
+            arrive_time: 到站时刻 "17:45"
         """
         hours, minutes = self._parse_duration_str(duration_str)
         self._journey_panel.set_duration(hours, minutes)
-        self._notebook.select(self._journey_tab)
+        self._journey_panel.set_train_info(start_time, arrive_time,
+                                            departure_date=self._query_date)
+        self._tabview.set("旅途规划")
         self._set_status(f"已从车次 {train_no} 获取时长: {hours}小时{minutes}分钟 → 旅途规划")
 
     @staticmethod
@@ -2643,7 +3106,7 @@ class MainWindow:
         text.insert(tk.END, help_text)
         text.configure(state=tk.DISABLED)
 
-        ttk.Button(dialog, text="关闭", command=dialog.destroy).pack(pady=(0, 10))
+        RoundedButton(dialog, text="关闭", command=dialog.destroy, color="secondary").pack(pady=(0, 10))
 
     def _show_about(self):
         """显示关于对话框"""

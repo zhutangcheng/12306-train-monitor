@@ -54,6 +54,9 @@ class JourneyPlan:
     profile_icon: str               # 用户身份图标
     # ---- V2 新增 ----
     orientation: str = "vertical"    # vertical / horizontal
+    # ---- 列车时刻 ----
+    departure_time: str = ""         # 发车时刻 "08:30"，空串=手动输入
+    arrival_time: str = ""           # 到站时刻 "17:45"
 
     def total_planned_minutes(self) -> int:
         """所有活动总时长"""
@@ -446,8 +449,15 @@ class JourneyPlanner:
         return None
 
     @classmethod
-    def generate(cls, total_minutes: int, profile: IdentityProfile) -> JourneyPlan:
-        """根据乘车总时长和用户身份生成旅途规划"""
+    def generate(cls, total_minutes: int, profile: IdentityProfile,
+                 departure_time: str = "", arrival_time: str = "",
+                 excluded_categories: set = None) -> JourneyPlan:
+        """根据乘车总时长和用户身份生成旅途规划
+
+        Args:
+            excluded_categories: 要排除的活动类别集合（如 {"entertainment", "audio"}）
+        """
+        excluded = excluded_categories or set()
         activities = []
 
         # 固定头部
@@ -458,13 +468,13 @@ class JourneyPlanner:
                      - COMMON_ACTIVITIES["settle"].duration_minutes
                      - COMMON_ACTIVITIES["disembark"].duration_minutes)
 
-        # 安排活动
+        # 安排活动（传入排除类别）
         if total_minutes >= cls.LONG_TRIP_THRESHOLD:
-            activities.extend(cls._plan_long_trip(remaining, profile))
+            activities.extend(cls._plan_long_trip(remaining, profile, excluded))
         elif total_minutes >= cls.MEDIUM_TRIP_THRESHOLD:
-            activities.extend(cls._plan_medium_trip(remaining, profile))
+            activities.extend(cls._plan_medium_trip(remaining, profile, excluded))
         else:
-            activities.extend(cls._plan_short_trip(remaining, profile))
+            activities.extend(cls._plan_short_trip(remaining, profile, excluded))
 
         # 固定尾部
         activities.append(cls._clone(COMMON_ACTIVITIES["disembark"]))
@@ -478,6 +488,8 @@ class JourneyPlanner:
             reminders=reminders,
             profile_name=profile.name,
             profile_icon=profile.icon,
+            departure_time=departure_time,
+            arrival_time=arrival_time,
         )
 
     @classmethod
@@ -539,6 +551,8 @@ class JourneyPlanner:
             reminders=plan.reminders,
             profile_name=plan.profile_name,
             profile_icon=plan.profile_icon,
+            departure_time=plan.departure_time,
+            arrival_time=plan.arrival_time,
         )
 
     # ================================================================
@@ -546,14 +560,16 @@ class JourneyPlanner:
     # ================================================================
 
     @classmethod
-    def _plan_long_trip(cls, remaining: int, profile: IdentityProfile) -> list[Activity]:
+    def _plan_long_trip(cls, remaining: int, profile: IdentityProfile,
+                         excluded: set = None) -> list[Activity]:
         """长途旅行 (>3h)"""
+        excluded = excluded or set()
         activities = []
         elapsed = 0
         last_health_break = 0
 
-        # 电影（如果剩余时间足够）
-        if remaining >= 130:
+        # 电影（如果剩余时间足够且未被排除）
+        if remaining >= 130 and "entertainment" not in excluded:
             movie = cls._clone(COMMON_ACTIVITIES["movie"])
             activities.append(movie)
             elapsed += movie.duration_minutes
@@ -561,7 +577,11 @@ class JourneyPlanner:
             elapsed += COMMON_ACTIVITIES["stretch"].duration_minutes
             last_health_break = elapsed
 
-        pool = list(profile.activity_pool)
+        pool = [a for a in profile.activity_pool if a.category not in excluded]
+        # 如果所有身份活动都被排除了，至少留一些通用活动
+        if not pool:
+            pool = [COMMON_ACTIVITIES[k] for k in ["music", "podcast", "scenery", "nap"]
+                    if COMMON_ACTIVITIES[k].category not in excluded]
         pool_index = 0
 
         while elapsed < remaining:
@@ -576,7 +596,7 @@ class JourneyPlanner:
                     last_health_break = elapsed
                     continue
 
-            if available >= 60:
+            if available >= 60 and pool:
                 act = cls._clone(pool[pool_index % len(pool)])
                 if act.duration_minutes > available:
                     act.duration_minutes = available - 5
@@ -585,18 +605,18 @@ class JourneyPlanner:
                 activities.append(act)
                 elapsed += act.duration_minutes
                 pool_index += 1
-            elif available >= 30:
+            elif available >= 30 and "audio" not in excluded:
                 activities.append(cls._clone(COMMON_ACTIVITIES["music"]))
                 elapsed += COMMON_ACTIVITIES["music"].duration_minutes
-            elif available >= 25:
+            elif available >= 25 and "rest" not in excluded:
                 activities.append(cls._clone(COMMON_ACTIVITIES["nap"]))
                 elapsed += COMMON_ACTIVITIES["nap"].duration_minutes
-            elif available >= 15:
+            elif available >= 15 and "food" not in excluded:
                 meal = cls._clone(COMMON_ACTIVITIES["meal"])
                 meal.duration_minutes = available
                 activities.append(meal)
                 elapsed += available
-            elif available >= 10:
+            elif available >= 10 and "rest" not in excluded:
                 activities.append(cls._clone(COMMON_ACTIVITIES["scenery"]))
                 elapsed += COMMON_ACTIVITIES["scenery"].duration_minutes
             else:
@@ -605,12 +625,17 @@ class JourneyPlanner:
         return activities
 
     @classmethod
-    def _plan_medium_trip(cls, remaining: int, profile: IdentityProfile) -> list[Activity]:
+    def _plan_medium_trip(cls, remaining: int, profile: IdentityProfile,
+                           excluded: set = None) -> list[Activity]:
         """中短途旅行 (1-3h)"""
+        excluded = excluded or set()
         activities = []
         elapsed = 0
         midpoint = remaining // 2
-        pool = list(profile.activity_pool)
+        pool = [a for a in profile.activity_pool if a.category not in excluded]
+        if not pool:
+            pool = [COMMON_ACTIVITIES[k] for k in ["music", "podcast", "scenery", "nap"]
+                    if COMMON_ACTIVITIES[k].category not in excluded]
         pool_index = 0
         has_stretched = False
 
@@ -627,20 +652,20 @@ class JourneyPlanner:
                     has_stretched = True
                     continue
 
-            if available >= 45:
+            if available >= 45 and pool:
                 act = cls._clone(pool[pool_index % len(pool)])
                 if act.duration_minutes > available:
                     act.duration_minutes = available
                 activities.append(act)
                 elapsed += act.duration_minutes
                 pool_index += 1
-            elif available >= 30:
+            elif available >= 30 and "audio" not in excluded:
                 activities.append(cls._clone(COMMON_ACTIVITIES["music"]))
                 elapsed += COMMON_ACTIVITIES["music"].duration_minutes
-            elif available >= 20:
+            elif available >= 20 and "rest" not in excluded:
                 activities.append(cls._clone(COMMON_ACTIVITIES["nap"]))
                 elapsed += COMMON_ACTIVITIES["nap"].duration_minutes
-            elif available >= 10:
+            elif available >= 10 and "rest" not in excluded:
                 activities.append(cls._clone(COMMON_ACTIVITIES["scenery"]))
                 elapsed += COMMON_ACTIVITIES["scenery"].duration_minutes
             else:
@@ -649,22 +674,24 @@ class JourneyPlanner:
         return activities
 
     @classmethod
-    def _plan_short_trip(cls, remaining: int, profile: IdentityProfile) -> list[Activity]:
+    def _plan_short_trip(cls, remaining: int, profile: IdentityProfile,
+                          excluded: set = None) -> list[Activity]:
         """短途旅行 (<1h)"""
+        excluded = excluded or set()
         activities = []
         available = remaining
 
-        if available >= 30:
+        if available >= 30 and "audio" not in excluded:
             activities.append(cls._clone(COMMON_ACTIVITIES["music"]))
             available -= 30
 
-        if available >= 10:
+        if available >= 10 and "rest" not in excluded:
             activities.append(cls._clone(COMMON_ACTIVITIES["scenery"]))
             available -= 10
 
         if available >= 15:
             for act in profile.activity_pool:
-                if act.duration_minutes <= available:
+                if act.category not in excluded and act.duration_minutes <= available:
                     cloned = cls._clone(act)
                     cloned.duration_minutes = available
                     activities.append(cloned)
@@ -756,12 +783,38 @@ def format_minutes(minutes: int) -> str:
         return f"{m}分钟"
 
 
+def minutes_to_clock(minutes: int, base_time: str = "") -> str:
+    """将相对分钟数转为真实时钟时间字符串
+
+    Args:
+        minutes: 从发车起算的相对分钟数（0 = 发车时刻）
+        base_time: 发车时刻 "HH:MM"，空串则退化为相对格式 "00:00"
+
+    Returns:
+        时钟时间如 "08:35"，或无 base_time 时返回相对格式 "00:35"
+    """
+    if not base_time:
+        return f"{minutes // 60:02d}:{minutes % 60:02d}"
+    try:
+        parts = base_time.strip().split(":")
+        base_h = int(parts[0])
+        base_m = int(parts[1])
+        total_m = base_h * 60 + base_m + minutes
+        clock_h = (total_m // 60) % 24
+        clock_m = total_m % 60
+        return f"{clock_h:02d}:{clock_m:02d}"
+    except (ValueError, IndexError):
+        return f"{minutes // 60:02d}:{minutes % 60:02d}"
+
+
 def plan_to_text(plan: JourneyPlan) -> str:
     """将旅途规划格式化为可读文本（Markdown 风格）"""
     lines = []
     lines.append("=" * 50)
     lines.append(f"🚄 旅途规划 — {plan.profile_icon} {plan.profile_name}")
     lines.append(f"🕐 乘车总时长: {format_minutes(plan.total_duration_minutes)}")
+    if plan.departure_time and plan.arrival_time:
+        lines.append(f"🚂 列车时间: {plan.departure_time} → {plan.arrival_time}")
     lines.append("=" * 50)
     lines.append("")
 
@@ -769,8 +822,8 @@ def plan_to_text(plan: JourneyPlan) -> str:
     for act in plan.activities:
         start = current_time
         end = current_time + act.duration_minutes
-        start_str = f"{start // 60:02d}:{start % 60:02d}"
-        end_str = f"{end // 60:02d}:{end % 60:02d}"
+        start_str = minutes_to_clock(start, plan.departure_time)
+        end_str = minutes_to_clock(end, plan.departure_time)
 
         status = " ✅" if act.completed else ""
         lines.append(f"│ {start_str} - {end_str} │ {act.icon} {act.name} ({act.duration_minutes}分钟){status}")
@@ -801,6 +854,8 @@ def plan_to_json(plan: JourneyPlan) -> str:
             "name": act.name,
             "start_minute": start,
             "end_minute": end,
+            "start_time": minutes_to_clock(start, plan.departure_time),
+            "end_time": minutes_to_clock(end, plan.departure_time),
             "duration_minutes": act.duration_minutes,
             "buffer_minutes": act.buffer_minutes,
             "category": act.category,
@@ -825,6 +880,8 @@ def plan_to_json(plan: JourneyPlan) -> str:
         "profile": {"name": plan.profile_name, "icon": plan.profile_icon},
         "activities": activities_json,
         "reminders": plan.reminders,
+        "departure_time": plan.departure_time,
+        "arrival_time": plan.arrival_time,
     }
 
     return json.dumps(data, ensure_ascii=False, indent=2)
